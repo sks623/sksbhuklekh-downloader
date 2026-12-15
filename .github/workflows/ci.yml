@@ -16,5 +16,5 @@ jobs:
           python-version: "3.12"
           cache: "pip"
       - run: |
-          pip install -r requirements.txt
+          pip install -r requirements.txt httpx
           python -m pytest tests/test_portable.py tests/test_portable_processes.py tests/test_presentation.py tests/test_web_upload.py tests/test_cloud_telegram.py -q
