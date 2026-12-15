@@ -6,7 +6,7 @@ compatibility_date = "2026-10-01"
 # Then replace the placeholder id below before running: npx wrangler deploy
 [[kv_namespaces]]
 binding = "BOT_STATE"
-id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+id = "5718d9033f4e4b83ac2a90699089cb3a"
 
 [vars]
 # Optional comma-separated chat IDs. Leave empty so anyone with the bot username can use it.

@@ -47,6 +47,9 @@ def write_index(output_path=None, catalog_path=None, labels_path=None):
     payload = build_index(catalog_path, labels_path)
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     target.write_bytes(raw)
+    if target.suffix == ".json":
+        js_target = target.with_suffix(".js")
+        js_target.write_bytes(b"export default " + raw + b";\n")
     gz_size = len(gzip.compress(raw, compresslevel=9))
     return {
         "path": str(target),

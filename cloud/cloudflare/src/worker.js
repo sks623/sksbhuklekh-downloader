@@ -1,4 +1,4 @@
-import catalog from './catalog_index.json' with { type: 'json' };
+import catalog from './catalog_index.js';
 
 const VILLAGE_PAGE_SIZE = 10;
 const TAHASIL_PAGE_SIZE = 16;
