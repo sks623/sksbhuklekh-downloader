@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bhulekh Odisha Scraper</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="mark">BO</span>
+      <div>
+        <strong>Bhulekh Scraper</strong>
+        <small>Kalahandi RoR</small>
+      </div>
+    </div>
+    <nav>
+      <a href="/" data-route="/">Dashboard</a>
+      <a href="/villages" data-route="/villages">Villages</a>
+      <a href="/jobs" data-route="/jobs">Jobs</a>
+      <a href="/logs" data-route="/logs">Logs</a>
+      <a href="/settings" data-route="/settings">Settings</a>
+    </nav>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h1 id="pageTitle">Dashboard</h1>
+        <p id="pageSubtitle">Parallel khata workers with resumable batches.</p>
+      </div>
+      <div class="controls">
+        <button id="startBtn" class="primary">Start</button>
+        <button id="pauseBtn">Pause</button>
+        <button id="resumeBtn">Resume</button>
+        <button id="stopBtn" class="danger">Stop</button>
+        <button id="recoverBtn">Recover frozen</button>
+      </div>
+    </header>
+
+    <section id="dashboardView" class="view">
+      <div class="metric-grid">
+        <article><span>Assigned villages</span><strong id="mAssignedVillages">0</strong></article>
+        <article><span>Running villages</span><strong id="mRunningVillages">0</strong></article>
+        <article><span>Completed villages</span><strong id="mCompletedVillages">0</strong></article>
+        <article><span>Failed villages</span><strong id="mFailedVillages">0</strong></article>
+        <article><span>Left villages</span><strong id="mLeftVillages">0</strong></article>
+        <article><span>Total khatas</span><strong id="mTotalKhatas">0</strong></article>
+        <article><span>Scraped khatas</span><strong id="mScrapedKhatas">0</strong></article>
+        <article><span>Failed khatas</span><strong id="mFailedKhatas">0</strong></article>
+        <article><span>Pending khatas</span><strong id="mPendingKhatas">0</strong></article>
+      </div>
+      <section class="panel">
+        <div class="panel-title">
+          <h2>Selected Village Local Storage</h2>
+          <span id="selectionStatusLabel">No active selection</span>
+        </div>
+        <div class="toolbar compact">
+          <button id="downloadSelectedMissing">Download missing</button>
+          <button id="retryCheckedFailed">Retry checked failed</button>
+          <button id="downloadSelectedMissingFailed" class="primary">Download missing + retry failed</button>
+          <button id="selectFailedStatus">Select failed</button>
+          <button id="generateFinalExcel">Generate final Excel</button>
+        </div>
+        <div id="finalExcelResult" class="selection-strip"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Retry</th><th>Tahasil</th><th>Village</th><th>Alias</th><th>Status</th>
+                <th>Total</th><th>Scraped</th><th>Failed</th><th>Missing</th><th>Done</th><th>Last Updated</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="selectionStatusTable"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title">
+          <h2>VillageWise Run Progress</h2>
+          <span id="currentRunLabel">No run yet</span>
+        </div>
+        <div class="toolbar compact">
+          <button id="retryRunCheckedFailed">Retry checked failed</button>
+          <button id="selectRunFailed">Select failed rows</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Retry</th><th>Tahasil</th><th>Village</th><th>Alias</th><th>Worker</th><th>Status</th>
+                <th>Total</th><th>Scraped</th><th>Failed</th><th>Pending</th><th>Done</th><th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="runVillagesTable"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-title">
+          <h2>Workers</h2>
+          <span id="runState">Idle</span>
+        </div>
+        <div id="workers" class="worker-grid"></div>
+      </section>
+    </section>
+
+    <section id="villagesView" class="view hidden">
+      <section class="panel">
+        <div class="toolbar">
+          <input id="villageSearch" placeholder="Search English alias or Odia village">
+          <select id="tahasilFilter"></select>
+          <select id="statusFilter">
+            <option value="all">All status</option>
+            <option value="pending">Pending</option>
+            <option value="complete">Complete</option>
+            <option value="failed">Failed</option>
+          </select>
+          <button id="selectVisible">Select visible</button>
+          <button id="clearSelected">Clear selected</button>
+          <button id="startSelected" class="primary">Start selected</button>
+          <button id="rebuildAliases">Rebuild aliases</button>
+        </div>
+        <div class="selection-strip">
+          <strong id="selectedCount">0 selected</strong>
+          <span>Only selected villages will be scraped when you use Start selected.</span>
+        </div>
+        <div class="upload-box">
+          <div>
+            <h2>Upload Village Excel</h2>
+            <p>Column A should contain village names. The app will match and preview before scraping.</p>
+          </div>
+          <div class="upload-actions">
+            <input id="villageFile" type="file" accept=".xlsx,.xlsm,.csv,.txt">
+            <button id="uploadVillages">Preview upload</button>
+            <button id="selectUploaded" disabled>Select uploaded</button>
+            <button id="clearUploaded" disabled>Clear uploaded</button>
+            <button id="startUploaded" class="primary" disabled>Start matched upload</button>
+          </div>
+        </div>
+        <div id="uploadPreview" class="upload-preview hidden"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Select</th><th>Tahasil</th><th>Village</th><th>English Alias</th><th>Khatiyans</th><th>Status</th><th>Edit Alias</th>
+              </tr>
+            </thead>
+            <tbody id="villagesTable"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section id="jobsView" class="view hidden">
+      <section class="panel">
+        <div class="panel-title">
+          <h2>5-village Jobs</h2>
+          <label class="check"><input id="showJobHistory" type="checkbox"> Show history</label>
+        </div>
+        <div id="jobsSummary" class="run-summary"></div>
+        <div id="jobsList" class="job-list"></div>
+      </section>
+    </section>
+
+    <section id="logsView" class="view hidden">
+      <section class="panel">
+        <div class="panel-title"><h2>Live Logs</h2><span>Latest first</span></div>
+        <pre id="logsBox"></pre>
+      </section>
+    </section>
+
+    <section id="settingsView" class="view hidden">
+      <section class="panel settings">
+        <label>Workers <input id="workersInput" type="number" min="1" max="5" value="5"></label>
+        <label>Khatas per batch <input id="chunkInput" type="number" min="1" max="100" value="100"></label>
+        <label>Tahasil <select id="startTahasil"></select></label>
+        <label>Output <select id="outputMode"><option value="per_tahasil">Per tahasil</option><option value="per_village">Per village</option></select></label>
+        <label>Rest after successes <input id="cooldownAfterSuccess" type="number" min="0" max="10000" value="0"></label>
+        <input id="failureCooldownThreshold" type="hidden" value="5">
+        <label>Wait after a round with no progress (seconds) <input id="cooldownSeconds" type="number" min="0" max="3600" value="180"></label>
+        <input id="maxJobAttempts" type="hidden" value="1">
+        <p>Browser scraping. Each missed khata is tried again after all workers finish the round. Retry rounds continue until complete or stopped.</p>
+        <label class="check"><input id="headlessInput" type="checkbox" checked> Headless browser</label>
+        <label class="check"><input id="forceInput" type="checkbox"> Force re-scrape</label>
+      </section>
+    </section>
+  </main>
+  <script src="/static/app.js?v=20261001-browser-rounds"></script>
+</body>
+</html>

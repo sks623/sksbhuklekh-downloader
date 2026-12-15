@@ -1,0 +1,15 @@
+name = "bhulekh-telegram-bot"
+main = "src/worker.js"
+compatibility_date = "2026-10-01"
+
+# Create with: npx wrangler kv namespace create BOT_STATE
+# Then replace the placeholder id below before running: npx wrangler deploy
+[[kv_namespaces]]
+binding = "BOT_STATE"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[vars]
+# Optional comma-separated chat IDs. Leave empty so anyone with the bot username can use it.
+TELEGRAM_ALLOWED_CHAT_IDS = ""
+GITHUB_BRANCH = "main"
+WORKFLOW_FILE = "scrape.yml"

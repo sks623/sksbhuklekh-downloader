@@ -1,0 +1,25 @@
+A new way to scrapping, and the scrapping should be done by going to the link. The link below is like that.
+A new way to scrapping, and the scrapping should be done by going to the link. The link below is like that.
+https://bhulekh.ori.nic.in/ViewRoR.aspx?DistCode=6&TehCode=1&VillCode=156&KhataNo=109&type=front
+If we alter the district code, tehsil code, village code and khata number accordingly, then that that particular page will open. No need to navigate through, you know, complex user interface and drop-downs. Only change the particular code in this link and that khata will appear.
+We don't have to manually pull out the drop down and put the drop down. Just, you know, change the village code and we'll keep iterating the khata number and then village all the khata will be, you know, open.
+is a simple interface, not that cluttered and you know, 5 to 6 tab interface, but a simple interface. And then, user will select district code, tehsil code, and all the village of that tehsil will be populated. User can select all the village, select its his desired village, and then start scrapping. Below that, there will be a status bar. The default worker will be 7. If user can want. Then he can change the default worker number will be at the side of the drop down and if user wants either he can increase or decrease but the default will be 7.
+Tahsil code, all the district code and all the village codes is in the Excel file below."D:\bhulekh scrapping\odisha_bhulekh_codes.xlsx"
+All the codes should be embedded, all the village code, district code should be embedded in the code and it should be visible in the user interface in in the form of drop down.
+worker allocation is pretty you know boggy and resources not being properly allocated. Currently workers are waiting to finish for other workers that is slowing down the thing. What we should do is we should first default the worker allocation the default Seven workers.Second, we'll divide each khata. Divide the total number of khatas by seven and allocate the numbers allocate the numbers to the seven. If it's not divisible by seven, then we will allocate accordingly. so that each worker assign their work. They will not wait for others.If in the meantime a single worker finished his quota earlier, then other six workers quota.
+
+If one worker finishes his work then remaining work should be again divided by Seven and again allocated between them.The loop should continue till the work is finished. Instead of letting worker Wait.
+
+How it is handling those error pages?
+
+Currently it's stock at a point for a very long time
+
+Each browser will close after 100 iterations. Close its browser and again open the browser and start scraping. After 100 scrap, that means in total 700 scraping.Even if the browser closes, the assignment assigned to each worker should not be changed. It should only change after one browser finishes its job and the reassignment occurs. The closing of the browser and cooling down will only happen after each scrapes 100 after a browser crosses 100 each.40 seconds of cooling down after a worker finishes 100.In that time it should close and open itself.There should not be any button to sort the excel. It should automatically be sorted after scrapping is finished.A simple looking user interface instead of these complicated and so many tabs. Everything should happen in a single tab.
+
+That should be an option of resume earlier session or create a new session. If user hits resume earlier session, then it should be automatically resumed. If user hits create a new session, then the new session will be started and everything of the status bar will be clear. Currently status bar is cluttered with all around status logs which is quite you know weird.
+If one browser in such times out or keeps moving for a very long time and shows error, then the browser should be closed and then opened again.
+Design of the interface is illustrated in the image."D:\bhulekh scrapping\Minimal Village Scraping Dashboard.png"
+Change the color scheme of the image, but overall interface should be simpler and should be understandable.
+The status area there should be a progress bar which clearly indicates how many you know khata has been assigned and how many khata has already been scrapped and how many has been left. Along with status area which will detail each worker's job and each worker's role along with the proper Indian timing. Currently it's GMT, it should be IST.
+You completely overhaul the interface or create a new one, I don't know, but I want this simpler interface.
+Ask me further questions or you can suggest me if anything I am missing. The goal is to efficiently scrap it with as much speed as possible, right? So that you should look into how the browser will be, you know, how the instances or worker will be treated. How we will treat if it keeps moving and keep keep loading. When you know, when we will scrap those HTML elements. Use the SKS web automation skills for this and also your, you know, your jurisdiction and make a detailed plan on this first and then we'll code.

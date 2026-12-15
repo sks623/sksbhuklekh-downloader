@@ -1,0 +1,4 @@
+Bhulekh v4.0.0-ui2: duplicate-launch and startup/session-history repair.
+Close the existing Bhulekh console before upgrading. Replace its EXE with BhulekhScraper-v4.0.0-ui2.exe in the SAME installation folder.
+Keep your existing portable_data and matching ms-playwright folders. This update contains no captured records and cannot replace saved data.
+Opening the installation again reuses its running dashboard. If an older window owns the data folder, close its console and use Retry connection. Do not delete the writer lock. New session remains the initial default.

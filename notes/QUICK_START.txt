@@ -1,0 +1,81 @@
+================================================================================
+BHULEKH SCRAPER - QUICK START GUIDE
+================================================================================
+
+🚀 TO START SCRAPING:
+────────────────────────────────────────────────────────────────────────────
+1. Open terminal/command prompt
+2. cd "C:\Users\HP\Desktop\bhulekh scrapping"
+3. python gui_scraper.py
+4. Click "START SCRAPING" button
+
+
+📋 WHAT'S READY:
+────────────────────────────────────────────────────────────────────────────
+✅ Database: 13 Tahasils, 2,221 Villages mapped
+✅ Scraping Engine: Tested and working (7.5s per Khatiyan)
+✅ CSV Output: One file per Tahasil (17 columns)
+✅ GUI: Full interface with progress tracking
+✅ Incremental Logic: Skip already-scraped khatiyans
+
+
+📊 STATUS:
+────────────────────────────────────────────────────────────────────────────
+Database:     database/scraping_progress.db
+Mapping:      config/tahasil_village_mapping.json
+Output:       output/kalahandi_*.csv
+Tests:        All passed ✅
+
+
+⏱️ TIME ESTIMATES:
+────────────────────────────────────────────────────────────────────────────
+Full District:         ~47 hours (with 10 browsers - future)
+                       ~19.5 days (single browser - current)
+Single Village:        ~15-30 minutes (depends on khatiyan count)
+Incremental Update:    ~2-3 hours (every 2 months)
+
+
+🎯 RECOMMENDED WORKFLOW:
+────────────────────────────────────────────────────────────────────────────
+1. Test: Scrape single Tahasil first
+   - GUI: Select "Single Tahasil" → Choose any → START
+   - Verify: Check output/*.csv files
+
+2. Production: Scrape all Tahasils
+   - GUI: Select "All Tahasils" → Incremental mode → START
+   - Let run overnight (will take ~20 hours for single browser)
+
+3. Incremental: Re-run every 2 months
+   - Same as #2 - will only scrape NEW khatiyans
+
+
+🔧 TROUBLESHOOTING:
+────────────────────────────────────────────────────────────────────────────
+GUI won't launch:           python -m tkinter (check if installed)
+Database missing:           python mapping_generator.py --yes
+Chrome issues:              Update Chrome to latest version
+Verify setup:               python test_setup.py
+
+
+📁 KEY FILES:
+────────────────────────────────────────────────────────────────────────────
+gui_scraper.py             - Main application ⭐
+scraping_engine.py         - Core scraper
+database_manager.py        - Database operations
+csv_manager.py             - CSV handling
+SESSION_SUMMARY.md         - Complete documentation
+
+
+📞 FOR HELP:
+────────────────────────────────────────────────────────────────────────────
+Read: SESSION_SUMMARY.md for full details
+Read: CLAUDE.md for project documentation
+Read: FINAL_IMPLEMENTATION_PLAN.txt for implementation details
+
+
+🎉 YOU'RE ALL SET!
+────────────────────────────────────────────────────────────────────────────
+The system is production-ready. Just run:
+    python gui_scraper.py
+
+================================================================================

@@ -1,0 +1,496 @@
+================================================================================
+BHULEKH SCRAPER v2.0 - WORKFLOW DIAGRAMS
+================================================================================
+
+================================================================================
+1. SYSTEM FLOW (Overall Architecture)
+================================================================================
+
+     USER                    GUI                  DATABASE              SCRAPER
+      │                       │                       │                    │
+      │                       │                       │                    │
+      │   Click START         │                       │                    │
+      ├──────────────────────>│                       │                    │
+      │                       │   Check progress      │                    │
+      │                       ├──────────────────────>│                    │
+      │                       │   <Return status>     │                    │
+      │                       │<──────────────────────┤                    │
+      │                       │                       │   Start scraping   │
+      │                       ├───────────────────────┴───────────────────>│
+      │                       │                       │                    │
+      │                       │                       │   For each Khatiyan│
+      │                       │                       │<───────────────────┤
+      │                       │   Update GUI          │   Save progress    │
+      │   <Progress update>   │<──────────────────────┼────────────────────┤
+      │<──────────────────────┤                       │                    │
+      │                       │                       │   Save to CSV      │
+      │                       │                       │<───────────────────┤
+      │                       │                       │                    │
+      │   <Completion>        │   <Scraping done>     │                    │
+      │<──────────────────────┤<──────────────────────┴────────────────────┤
+      │                       │                       │                    │
+
+
+================================================================================
+2. INCREMENTAL SCRAPING LOGIC (Smart Skip)
+================================================================================
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ START: Select Village                                                       │
+└────────────────────┬───────────────────────────────────────────────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Get total Khatiyans       │
+         │ from website dropdown     │
+         │ (e.g., 200 Khatiyans)     │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Query database:           │
+         │ How many already scraped? │
+         │ (e.g., 184 scraped)       │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Calculate NEW:            │
+         │ 200 - 184 = 16 NEW        │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Get FAILED from database: │
+         │ (e.g., 3 failed)          │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ TO SCRAPE:                │
+         │ • NEW: 185-200 (16)       │
+         │ • RETRY: 3, 15, 67 (3)    │
+         │ TOTAL: 19 Khatiyans       │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+    ┌────────────────────────────────────────┐
+    │ Loop through these 19 Khatiyans only   │
+    │ (Skip 184 already-scraped ones!)       │
+    └────────────────┬───────────────────────┘
+                     │
+                     ▼
+              ┌─────────────┐
+              │   SUCCESS   │
+              └─────────────┘
+
+
+================================================================================
+3. NESTED LOOP STRUCTURE (District → Tahasil → Village → Khatiyan)
+================================================================================
+
+START SCRAPING
+    │
+    └─► DISTRICT LOOP (Fixed: KALAHANDI)
+         │
+         └─► TAHASIL LOOP (13 Tahasils)
+              │
+              ├─► Select District: "KALAHANDI" (value="6")
+              ├─► Select Tahasil: e.g., "କର୍ଲାମୁଣ୍ଡା" (value="12")
+              │
+              └─► VILLAGE LOOP (varies per Tahasil, e.g., 62 villages)
+                   │
+                   ├─► Select Village: e.g., "ଅଗାଧୁପୁର" (value="1")
+                   ├─► Get total Khatiyans from dropdown
+                   ├─► Check database for already-scraped
+                   │
+                   └─► KHATIYAN LOOP (only NEW/FAILED ones)
+                        │
+                        ├─► Select Khatiyan: e.g., "185" (NEW)
+                        ├─► Click "View ROR"
+                        ├─► Extract data (7.5 seconds)
+                        ├─► Save to CSV (Tahasil-level)
+                        ├─► Update database (mark "scraped")
+                        ├─► Click "Khatiyan Page" (go back)
+                        │
+                        └─► Next Khatiyan (186, 187, ...)
+                             │
+                             └─► When all Khatiyans done
+                                  │
+                                  └─► Next Village (no page reload!)
+                                       │
+                                       └─► When all Villages done
+                                            │
+                                            └─► Next Tahasil (new page)
+                                                 │
+                                                 └─► When all Tahasils done
+                                                      │
+                                                      └─► COMPLETE!
+
+
+================================================================================
+4. ERROR HANDLING FLOW
+================================================================================
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Scraping Khatiyan 147                                                        │
+└────────────────────┬────────────────────────────────────────────────────────┘
+                     │
+                     ▼
+         ┌───────────────────────┐
+         │ Try to scrape         │
+         │ (attempt 1)           │
+         └──────┬────────────────┘
+                │
+                ▼
+        ┌───────────────┐
+        │   SUCCESS?    │
+        └───┬───────┬───┘
+            │       │
+           YES      NO
+            │       │
+            ▼       ▼
+    ┌──────────┐  ┌────────────────────┐
+    │ Save to  │  │ Wait 10s           │
+    │ CSV &    │  │ Retry (attempt 2)  │
+    │ Mark     │  │ with longer waits  │
+    │ "scraped"│  └──────┬─────────────┘
+    └──────────┘         │
+                         ▼
+                 ┌───────────────┐
+                 │   SUCCESS?    │
+                 └───┬───────┬───┘
+                     │       │
+                    YES      NO
+                     │       │
+                     ▼       ▼
+             ┌──────────┐  ┌────────────────────┐
+             │ Save &   │  │ Wait 30s           │
+             │ Mark     │  │ Retry (attempt 3)  │
+             │ "scraped"│  │ with max waits     │
+             └──────────┘  └──────┬─────────────┘
+                                  │
+                                  ▼
+                          ┌───────────────┐
+                          │   SUCCESS?    │
+                          └───┬───────┬───┘
+                              │       │
+                             YES      NO
+                              │       │
+                              ▼       ▼
+                      ┌──────────┐  ┌──────────────────┐
+                      │ Save &   │  │ Mark "failed" in │
+                      │ Mark     │  │ database         │
+                      │ "scraped"│  │ Add to retry     │
+                      └──────────┘  │ queue            │
+                                    │ Continue to next │
+                                    └──────────────────┘
+
+
+================================================================================
+5. DATABASE STATE TRANSITIONS
+================================================================================
+
+KHATIYAN STATUS LIFECYCLE:
+
+  ┌─────────────┐
+  │ not_scraped │ ← Initial state (new Khatiyan discovered)
+  └──────┬──────┘
+         │
+         │ Scraping attempt
+         ▼
+  ┌─────────────┐
+  │ in_progress │ ← Currently being scraped
+  └──────┬──────┘
+         │
+         ▼
+    ┌────────┐
+    │SUCCESS?│
+    └─┬────┬─┘
+      │    │
+     YES   NO
+      │    │
+      ▼    ▼
+  ┌────────┐  ┌────────┐
+  │scraped │  │ failed │ ← Max retries exceeded
+  └────────┘  └───┬────┘
+      │           │
+      │           │ Manual retry or next run
+      │           ▼
+      │       ┌────────┐
+      │       │ retry  │ ← Scheduled for retry
+      │       └───┬────┘
+      │           │
+      │           ▼
+      │      (Retry attempt)
+      │           │
+      │           ▼
+      └───────────┤
+                  ▼
+              ┌────────┐
+              │scraped │ ← Final success state
+              └────────┘
+
+
+================================================================================
+6. CSV WRITING FLOW (Per Tahasil)
+================================================================================
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Scraping Tahasil: କର୍ଲାମୁଣ୍ଡା (Karlamunda)                                │
+└────────────────────┬───────────────────────────────────────────────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Check if CSV exists:      │
+         │ kalahandi_karlamunda.csv  │
+         └──────┬────────────────────┘
+                │
+                ▼
+        ┌───────────────┐
+        │   EXISTS?     │
+        └───┬───────┬───┘
+            │       │
+           NO      YES
+            │       │
+            ▼       ▼
+    ┌──────────────┐  ┌────────────────┐
+    │ Create new   │  │ Open in append │
+    │ Write header │  │ mode (no header)│
+    └──────┬───────┘  └────────┬───────┘
+           │                   │
+           └─────────┬─────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ For each Khatiyan:        │
+         │ Extract data → Write rows │
+         │ (one row per plot)        │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Thread-safe file lock     │
+         │ (prevent conflicts)       │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Write/Append to CSV       │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Unlock file               │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Continue to next Khatiyan │
+         └───────────────────────────┘
+
+RESULT: Single CSV per Tahasil with all villages' data
+
+
+================================================================================
+7. GUI UPDATE FLOW (Real-time Progress)
+================================================================================
+
+SCRAPER THREAD                      QUEUE                    GUI THREAD
+     │                                │                           │
+     │  Scraping Khatiyan 145         │                           │
+     ├───────────────────────────────>│                           │
+     │                                │  Get update               │
+     │                                │<──────────────────────────┤
+     │                                │  {                        │
+     │                                │    khatiyan: 145,         │
+     │                                │    status: 'success',     │
+     │                                │    plots: 12,             │
+     │                                │    time: 7.5s             │
+     │                                │  }                        │
+     │                                ├──────────────────────────>│
+     │                                │                           │
+     │                                │           Update progress │
+     │                                │           bars & logs     │
+     │                                │<──────────────────────────┤
+     │                                │                           │
+     │  Scraping Khatiyan 146         │                           │
+     ├───────────────────────────────>│                           │
+     │                                │  Get update               │
+     │                                │<──────────────────────────┤
+     │                                ├──────────────────────────>│
+     │                                │                           │
+
+Queue ensures thread-safe communication:
+- Scraper puts updates in queue
+- GUI polls queue every 100ms
+- Updates displayed in real-time
+
+
+================================================================================
+8. COMPLETE WORKFLOW (End-to-End)
+================================================================================
+
+USER STARTS SCRAPING
+         │
+         ▼
+┌─────────────────────────────────────────┐
+│ GUI: Read configuration                 │
+│ - Tahasil: All or specific?             │
+│ - Mode: Incremental or full?            │
+└────────────────┬────────────────────────┘
+                 │
+                 ▼
+┌─────────────────────────────────────────┐
+│ DATABASE: Load existing progress        │
+│ - Which Khatiyans scraped?              │
+│ - Which failed?                         │
+│ - Resume point?                         │
+└────────────────┬────────────────────────┘
+                 │
+                 ▼
+┌─────────────────────────────────────────┐
+│ SCRAPER: Initialize browser             │
+│ - Navigate to bhulekh.ori.nic.in        │
+│ - Select District: KALAHANDI            │
+└────────────────┬────────────────────────┘
+                 │
+                 ▼
+         ┌───────────────┐
+         │ TAHASIL LOOP  │◄─────┐
+         └───────┬───────┘      │
+                 │              │
+                 ▼              │
+         ┌───────────────┐      │
+         │ VILLAGE LOOP  │◄──┐  │
+         └───────┬───────┘   │  │
+                 │           │  │
+                 ▼           │  │
+    ┌─────────────────────┐  │  │
+    │ Get total Khatiyans │  │  │
+    └─────────┬───────────┘  │  │
+              │              │  │
+              ▼              │  │
+    ┌─────────────────────┐  │  │
+    │ Check DB: Scraped?  │  │  │
+    └─────────┬───────────┘  │  │
+              │              │  │
+              ▼              │  │
+    ┌─────────────────────┐  │  │
+    │ Identify NEW/FAILED │  │  │
+    └─────────┬───────────┘  │  │
+              │              │  │
+              ▼              │  │
+         ┌───────────────┐   │  │
+         │ KHATIYAN LOOP │◄─┐│  │
+         └───────┬───────┘  ││  │
+                 │          ││  │
+                 ▼          ││  │
+    ┌─────────────────────┐ ││  │
+    │ Scrape Khatiyan     │ ││  │
+    │ (7.5 seconds)       │ ││  │
+    └─────────┬───────────┘ ││  │
+              │             ││  │
+              ▼             ││  │
+    ┌─────────────────────┐ ││  │
+    │ Save to CSV         │ ││  │
+    │ (Tahasil-level)     │ ││  │
+    └─────────┬───────────┘ ││  │
+              │             ││  │
+              ▼             ││  │
+    ┌─────────────────────┐ ││  │
+    │ Update DB: "scraped"│ ││  │
+    └─────────┬───────────┘ ││  │
+              │             ││  │
+              ▼             ││  │
+    ┌─────────────────────┐ ││  │
+    │ Update GUI progress │ ││  │
+    └─────────┬───────────┘ ││  │
+              │             ││  │
+              ▼             ││  │
+         More Khatiyans? ───┘│  │
+              NO             │  │
+              │              │  │
+              ▼              │  │
+         More Villages? ─────┘  │
+              NO                │
+              │                 │
+              ▼                 │
+         More Tahasils? ────────┘
+              NO
+              │
+              ▼
+┌─────────────────────────────────────────┐
+│ COMPLETE!                               │
+│ - Show summary statistics               │
+│ - List failed Khatiyans (if any)        │
+│ - Offer retry option                    │
+└─────────────────────────────────────────┘
+
+
+================================================================================
+9. RESUME CAPABILITY
+================================================================================
+
+SCENARIO: Scraping interrupted at Khatiyan 145 of Village 15, Tahasil 2
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ User clicks START again                                                     │
+└────────────────────┬───────────────────────────────────────────────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Load database state       │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Find last completed:      │
+         │ Tahasil: 2                │
+         │ Village: 15               │
+         │ Khatiyan: 144 (last OK)   │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Ask user:                 │
+         │ "Resume from Khatiyan 145,│
+         │  Village 15, Tahasil 2?"  │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ User confirms             │
+         └───────────┬───────────────┘
+                     │
+                     ▼
+         ┌───────────────────────────┐
+         │ Navigate to:              │
+         │ - Select Tahasil 2        │
+         │ - Select Village 15       │
+         │ - Select Khatiyan 145     │
+         │ - Continue scraping!      │
+         └───────────────────────────┘
+
+NO DATA LOSS! All progress saved in database.
+
+
+================================================================================
+SUMMARY
+================================================================================
+
+KEY FLOWS:
+  1. ✅ Incremental scraping (skip already-scraped)
+  2. ✅ Error handling (3 retries, then queue)
+  3. ✅ Nested loops (Tahasil → Village → Khatiyan)
+  4. ✅ CSV per Tahasil (organized output)
+  5. ✅ Resume capability (no data loss)
+  6. ✅ Real-time GUI updates (progress tracking)
+
+RESULT:
+  - Efficient: Only scrape what's needed
+  - Reliable: Never lose progress
+  - User-friendly: Visual progress tracking
+  - Organized: 13 manageable CSV files
+
+Ready to implement! 🚀

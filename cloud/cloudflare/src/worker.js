@@ -1,0 +1,599 @@
+import catalog from './catalog_index.json' with { type: 'json' };
+
+const VILLAGE_PAGE_SIZE = 10;
+const TAHASIL_PAGE_SIZE = 16;
+const SEARCH_PAGE_SIZE = 10;
+const STATE_TTL_SECONDS = 7 * 24 * 60 * 60;
+const MEMORY_FALLBACK = new Map();
+
+export function defaultState() {
+  return {
+    district: null,
+    tahasil: null,
+    selected: [],
+    workers: 7,
+    exportMode: 'per_village',
+    searchQuery: '',
+    awaitingSearchFor: null,
+    page: 0,
+  };
+}
+
+export function isAuthorized(chatId, env) {
+  const raw = (env?.TELEGRAM_ALLOWED_CHAT_IDS || '').trim();
+  if (!raw) return true;
+  const allowed = new Set(raw.split(',').map(s => s.trim()).filter(Boolean));
+  return allowed.has(String(chatId));
+}
+
+export function formatPlaceLabel(code, odia, english, showCode = false) {
+  const base = english ? `${english} (${odia})` : odia;
+  return showCode ? `${base} [${code}]` : base;
+}
+
+export function getDistrict(code) {
+  return catalog.districts.find(d => d[0] === String(code)) || null;
+}
+
+export function getTahasil(dCode, tCode) {
+  const list = catalog.tahasils[String(dCode)] || [];
+  return list.find(t => t[0] === String(tCode)) || null;
+}
+
+export function searchVillagesInTahasil(dCode, tCode, query) {
+  const dt = `${dCode}/${tCode}`;
+  const list = catalog.villages[dt] || [];
+  const q = String(query || '').trim().toLocaleLowerCase();
+  if (!q) return list;
+  return list.filter(([vCode, odia, english]) =>
+    String(vCode).toLocaleLowerCase().includes(q) ||
+    String(odia).toLocaleLowerCase().includes(q) ||
+    String(english || '').toLocaleLowerCase().includes(q)
+  );
+}
+
+export function searchGlobalVillages(query, limit = 25) {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const parts = q.split(/\s+/);
+  const dtMatch = parts[0].match(/^(\d+)\/(\d+)$/);
+  if (dtMatch) {
+    const [, dCode, tCode] = dtMatch;
+    const subQuery = parts.slice(1).join(' ');
+    const rows = searchVillagesInTahasil(dCode, tCode, subQuery).slice(0, limit);
+    const d = getDistrict(dCode);
+    const t = getTahasil(dCode, tCode);
+    return rows.map(([vCode, odia, english]) => ({
+      key: `${dCode}/${tCode}/${vCode}`,
+      vCode,
+      odia,
+      english,
+      context: `${d ? (d[2] || d[1]) : dCode} / ${t ? (t[2] || t[1]) : tCode}`,
+    }));
+  }
+  const needle = q.toLocaleLowerCase();
+  const hits = [];
+  for (const [dt, list] of Object.entries(catalog.villages)) {
+    const [dCode, tCode] = dt.split('/');
+    for (const [vCode, odia, english] of list) {
+      if (
+        String(vCode).toLocaleLowerCase().includes(needle) ||
+        String(odia).toLocaleLowerCase().includes(needle) ||
+        String(english || '').toLocaleLowerCase().includes(needle)
+      ) {
+        const d = getDistrict(dCode);
+        const t = getTahasil(dCode, tCode);
+        hits.push({
+          key: `${dt}/${vCode}`,
+          vCode,
+          odia,
+          english,
+          context: `${d ? (d[2] || d[1]) : dCode} / ${t ? (t[2] || t[1]) : tCode}`,
+        });
+        if (hits.length >= limit) return hits;
+      }
+    }
+  }
+  return hits;
+}
+
+function isVillageSelected(state, dCode, tCode, vCode) {
+  const vKey = `${dCode}/${tCode}/${vCode}`;
+  const tToken = `TAHASIL:${dCode}/${tCode}`;
+  return state.selected.includes(vKey) || state.selected.includes(tToken);
+}
+
+function selectionCount(state) {
+  let count = 0;
+  for (const item of state.selected) {
+    if (item.startsWith('TAHASIL:')) {
+      const dt = item.slice('TAHASIL:'.length);
+      count += (catalog.villages[dt] || []).length;
+    } else {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function selectionSummaryText(state) {
+  const count = selectionCount(state);
+  const modeLabel = state.exportMode === 'per_village' ? 'Per-Village (default)' : 'Combined (1 Excel)';
+  return `Selected: ${count} village(s) | Workers: ${state.workers} | Export: ${modeLabel}`;
+}
+
+export function buildDistrictsView(state) {
+  const rows = [];
+  for (let i = 0; i < catalog.districts.length; i += 2) {
+    const pair = catalog.districts.slice(i, i + 2).map(([code, odia, english]) => ({
+      text: formatPlaceLabel(code, odia, english),
+      callback_data: `d:${code}:0`,
+    }));
+    rows.push(pair);
+  }
+  if (selectionCount(state) > 0) {
+    rows.push([
+      { text: `🚀 Start Download (${selectionCount(state)})`, callback_data: 'go' },
+      { text: '🧹 Clear', callback_data: 'clr' },
+    ]);
+  }
+  const text =
+    `Bhulekh Odisha Cloud Scraper\n` +
+    `${selectionSummaryText(state)}\n\n` +
+    `Select a District (30 available):`;
+  return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+export function buildTahasilsView(state, dCode, page = 0) {
+  const district = getDistrict(dCode);
+  const list = catalog.tahasils[String(dCode)] || [];
+  const totalPages = Math.max(1, Math.ceil(list.length / TAHASIL_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = list.slice(safePage * TAHASIL_PAGE_SIZE, (safePage + 1) * TAHASIL_PAGE_SIZE);
+
+  const rows = [];
+  for (let i = 0; i < slice.length; i += 2) {
+    rows.push(
+      slice.slice(i, i + 2).map(([code, odia, english]) => ({
+        text: formatPlaceLabel(code, odia, english),
+        callback_data: `t:${dCode}:${code}:0`,
+      }))
+    );
+  }
+  if (totalPages > 1) {
+    const nav = [];
+    if (safePage > 0) nav.push({ text: '◀️ Prev', callback_data: `d:${dCode}:${safePage - 1}` });
+    nav.push({ text: `${safePage + 1}/${totalPages}`, callback_data: 'noop' });
+    if (safePage < totalPages - 1) nav.push({ text: 'Next ▶️', callback_data: `d:${dCode}:${safePage + 1}` });
+    rows.push(nav);
+  }
+  rows.push([{ text: '⬅️ All Districts', callback_data: 'm:d:0' }]);
+
+  const dName = district ? formatPlaceLabel(district[0], district[1], district[2]) : dCode;
+  const text =
+    `District: ${dName}\n` +
+    `${selectionSummaryText(state)}\n\n` +
+    `Select a Tahasil (${list.length} available):`;
+  return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '') {
+  const district = getDistrict(dCode);
+  const tahasil = getTahasil(dCode, tCode);
+  const allInTahasil = catalog.villages[`${dCode}/${tCode}`] || [];
+  const filtered = searchQuery
+    ? searchVillagesInTahasil(dCode, tCode, searchQuery)
+    : allInTahasil;
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / VILLAGE_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = filtered.slice(safePage * VILLAGE_PAGE_SIZE, (safePage + 1) * VILLAGE_PAGE_SIZE);
+
+  const rows = [];
+  for (const [vCode, odia, english] of slice) {
+    const checked = isVillageSelected(state, dCode, tCode, vCode);
+    const mark = checked ? '✅' : '⬜';
+    rows.push([
+      {
+        text: `${mark} ${formatPlaceLabel(vCode, odia, english, true)}`,
+        callback_data: `v:${dCode}/${tCode}/${vCode}`,
+      },
+    ]);
+  }
+
+  if (totalPages > 1) {
+    const nav = [];
+    const prefix = searchQuery ? `sp:${dCode}/${tCode}` : `t:${dCode}:${tCode}`;
+    if (safePage > 0) nav.push({ text: '◀️ Prev', callback_data: `${prefix}:${safePage - 1}` });
+    nav.push({ text: `Page ${safePage + 1}/${totalPages}`, callback_data: 'noop' });
+    if (safePage < totalPages - 1) nav.push({ text: 'Next ▶️', callback_data: `${prefix}:${safePage + 1}` });
+    rows.push(nav);
+  }
+
+  rows.push([
+    { text: '🔍 Search in Chat', callback_data: `srch:${dCode}/${tCode}` },
+    { text: '🔎 Inline Search', switch_inline_query_current_chat: `${dCode}/${tCode} ` },
+  ]);
+
+  if (searchQuery) {
+    rows.push([{ text: '✖️ Clear Search Filter', callback_data: `t:${dCode}:${tCode}:0` }]);
+  }
+
+  const tahasilAllSelected = state.selected.includes(`TAHASIL:${dCode}/${tCode}`);
+  rows.push([
+    {
+      text: tahasilAllSelected ? '☑️ Tahasil Selected (Tap to Undo)' : `☑️ Select All (${allInTahasil.length})`,
+      callback_data: `sa:${dCode}/${tCode}`,
+    },
+    { text: '🧹 Clear All', callback_data: 'clr' },
+  ]);
+
+  rows.push([
+    {
+      text: state.exportMode === 'per_village' ? '📄 Mode: Per-Village' : '📄 Mode: Combined',
+      callback_data: 'cfg:m',
+    },
+    { text: `⚙️ Workers: ${state.workers}`, callback_data: 'cfg:w' },
+  ]);
+
+  const count = selectionCount(state);
+  rows.push([
+    { text: '⬅️ Tahasils', callback_data: `d:${dCode}:0` },
+    { text: count > 0 ? `🚀 Start Download (${count})` : '🚀 Start Download', callback_data: 'go' },
+  ]);
+
+  const dName = district ? formatPlaceLabel(district[0], district[1], district[2]) : dCode;
+  const tName = tahasil ? formatPlaceLabel(tahasil[0], tahasil[1], tahasil[2]) : tCode;
+  const filterLine = searchQuery
+    ? `Search "${searchQuery}": ${filtered.length} match(es) out of ${allInTahasil.length}`
+    : `Villages: ${allInTahasil.length} total`;
+
+  const text =
+    `${dName} -> ${tName}\n` +
+    `${filterLine}\n` +
+    `${selectionSummaryText(state)}`;
+
+  return { text, reply_markup: { inline_keyboard: rows } };
+}
+
+function buildWorkersView(state) {
+  const choices = [1, 3, 5, 7, 10, 12, 15];
+  const rows = [
+    choices.slice(0, 4).map(n => ({
+      text: state.workers === n ? `✅ ${n}` : `${n}`,
+      callback_data: `w:${n}`,
+    })),
+    choices.slice(4).map(n => ({
+      text: state.workers === n ? `✅ ${n}` : `${n}`,
+      callback_data: `w:${n}`,
+    })),
+    [{ text: '⬅️ Back to Villages', callback_data: `t:${state.district}:${state.tahasil}:${state.page || 0}` }],
+  ];
+  return {
+    text: `Select concurrent headless browser workers (default 7, max 15):\nCurrent: ${state.workers}`,
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+async function loadState(env, chatId) {
+  const key = `chat:${chatId}`;
+  let raw = null;
+  if (env?.BOT_STATE) {
+    raw = await env.BOT_STATE.get(key);
+  } else {
+    raw = MEMORY_FALLBACK.get(key) || null;
+  }
+  if (!raw) return defaultState();
+  try {
+    return { ...defaultState(), ...JSON.parse(raw) };
+  } catch {
+    return defaultState();
+  }
+}
+
+async function saveState(env, chatId, state) {
+  const key = `chat:${chatId}`;
+  const serialized = JSON.stringify(state);
+  if (env?.BOT_STATE) {
+    await env.BOT_STATE.put(key, serialized, { expirationTtl: STATE_TTL_SECONDS });
+  } else {
+    MEMORY_FALLBACK.set(key, serialized);
+  }
+}
+
+async function tg(env, method, payload) {
+  const resp = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
+  if (!data.ok && !String(data.description || '').includes('message is not modified')) {
+    console.error(`Telegram ${method} error:`, data);
+  }
+  return data;
+}
+
+async function dispatchGithubWorkflow(env, inputs) {
+  const branch = env.GITHUB_BRANCH || 'main';
+  const workflow = env.WORKFLOW_FILE || 'scrape.yml';
+  const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/workflows/${workflow}/dispatches`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${env.GITHUB_PAT}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'bhulekh-telegram-worker',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+    body: JSON.stringify({ ref: branch, inputs }),
+  });
+  if (!resp.ok) {
+    const body = await resp.text();
+    throw new Error(`GitHub dispatch failed (${resp.status}): ${body}`);
+  }
+}
+
+async function renderCurrentView(env, chatId, messageId, state, asNewMessage = false) {
+  let view;
+  if (state.district && state.tahasil) {
+    view = buildVillagesView(state, state.district, state.tahasil, state.page || 0, state.searchQuery || '');
+  } else if (state.district) {
+    view = buildTahasilsView(state, state.district, state.page || 0);
+  } else {
+    view = buildDistrictsView(state);
+  }
+  if (asNewMessage || !messageId) {
+    return tg(env, 'sendMessage', { chat_id: chatId, ...view });
+  }
+  return tg(env, 'editMessageText', { chat_id: chatId, message_id: messageId, ...view });
+}
+
+async function handleCallback(env, query) {
+  const chatId = query.message?.chat?.id || query.from.id;
+  const messageId = query.message?.message_id;
+
+  if (!isAuthorized(chatId, env)) {
+    await tg(env, 'answerCallbackQuery', {
+      callback_query_id: query.id,
+      text: 'This bot is restricted to authorized users.',
+      show_alert: true,
+    });
+    return;
+  }
+
+  const data = query.data || '';
+  if (data === 'noop') {
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
+    return;
+  }
+
+  const state = await loadState(env, chatId);
+
+  if (data.startsWith('m:d:')) {
+    state.district = null;
+    state.tahasil = null;
+    state.searchQuery = '';
+    state.awaitingSearchFor = null;
+    state.page = 0;
+  } else if (data.startsWith('d:')) {
+    const [, dCode, pageStr] = data.split(':');
+    state.district = dCode;
+    state.tahasil = null;
+    state.searchQuery = '';
+    state.awaitingSearchFor = null;
+    state.page = Number(pageStr || 0);
+  } else if (data.startsWith('t:')) {
+    const [, dCode, tCode, pageStr] = data.split(':');
+    state.district = dCode;
+    state.tahasil = tCode;
+    state.searchQuery = '';
+    state.awaitingSearchFor = null;
+    state.page = Number(pageStr || 0);
+  } else if (data.startsWith('sp:')) {
+    const [, dt, pageStr] = data.split(':');
+    const [dCode, tCode] = dt.split('/');
+    state.district = dCode;
+    state.tahasil = tCode;
+    state.page = Number(pageStr || 0);
+  } else if (data.startsWith('v:')) {
+    const vKey = data.slice(2);
+    const [dCode, tCode] = vKey.split('/');
+    const tToken = `TAHASIL:${dCode}/${tCode}`;
+    if (state.selected.includes(tToken)) {
+      state.selected = state.selected.filter(x => x !== tToken);
+      const allKeys = (catalog.villages[`${dCode}/${tCode}`] || []).map(([v]) => `${dCode}/${tCode}/${v}`);
+      for (const k of allKeys) {
+        if (k !== vKey && !state.selected.includes(k)) state.selected.push(k);
+      }
+    } else if (state.selected.includes(vKey)) {
+      state.selected = state.selected.filter(x => x !== vKey);
+    } else {
+      state.selected.push(vKey);
+    }
+  } else if (data.startsWith('sa:')) {
+    const dt = data.slice(3);
+    const tToken = `TAHASIL:${dt}`;
+    if (state.selected.includes(tToken)) {
+      state.selected = state.selected.filter(x => x !== tToken);
+    } else {
+      state.selected = state.selected.filter(x => !x.startsWith(`${dt}/`));
+      state.selected.push(tToken);
+    }
+  } else if (data === 'clr') {
+    state.selected = [];
+  } else if (data === 'cfg:m') {
+    state.exportMode = state.exportMode === 'per_village' ? 'combined' : 'per_village';
+  } else if (data === 'cfg:w') {
+    await saveState(env, chatId, state);
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
+    await tg(env, 'editMessageText', { chat_id: chatId, message_id: messageId, ...buildWorkersView(state) });
+    return;
+  } else if (data.startsWith('w:')) {
+    const n = Number(data.slice(2));
+    if (n >= 1 && n <= 15) state.workers = n;
+  } else if (data.startsWith('srch:')) {
+    const dt = data.slice(5);
+    const [dCode, tCode] = dt.split('/');
+    state.district = dCode;
+    state.tahasil = tCode;
+    state.awaitingSearchFor = dt;
+    await saveState(env, chatId, state);
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
+    const tahasil = getTahasil(dCode, tCode);
+    const tLabel = tahasil ? formatPlaceLabel(tahasil[0], tahasil[1], tahasil[2]) : dt;
+    await tg(env, 'sendMessage', {
+      chat_id: chatId,
+      text: `Send the village name (English or Odia) or village code to search in ${tLabel}:`,
+      reply_markup: { force_reply: true, selective: true },
+    });
+    return;
+  } else if (data === 'go') {
+    if (selectionCount(state) === 0) {
+      await tg(env, 'answerCallbackQuery', {
+        callback_query_id: query.id,
+        text: 'Select at least one village first.',
+        show_alert: true,
+      });
+      return;
+    }
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Starting cloud download...' });
+    const statusMsg = await tg(env, 'sendMessage', {
+      chat_id: chatId,
+      text:
+        `⏳ Queued on GitHub Cloud Worker...\n` +
+        `Villages: ${selectionCount(state)} | Workers: ${state.workers} | Mode: ${state.exportMode}\n` +
+        `Waiting for runner startup...`,
+    });
+    const statusMsgId = statusMsg?.result?.message_id ? String(statusMsg.result.message_id) : '';
+    try {
+      await dispatchGithubWorkflow(env, {
+        village_keys: state.selected.join(','),
+        workers: String(state.workers),
+        export_mode: state.exportMode,
+        chat_id: String(chatId),
+        status_message_id: statusMsgId,
+      });
+    } catch (err) {
+      if (statusMsgId) {
+        await tg(env, 'editMessageText', {
+          chat_id: chatId,
+          message_id: Number(statusMsgId),
+          text: `❌ Could not start cloud worker: ${err.message}`,
+        });
+      }
+    }
+    return;
+  }
+
+  await saveState(env, chatId, state);
+  await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
+  await renderCurrentView(env, chatId, messageId, state, false);
+}
+
+async function handleMessage(env, msg) {
+  const chatId = msg.chat?.id;
+  if (!chatId) return;
+  if (!isAuthorized(chatId, env)) {
+    await tg(env, 'sendMessage', { chat_id: chatId, text: 'Access denied for this chat.' });
+    return;
+  }
+
+  const text = (msg.text || '').trim();
+  if (text === '/start' || text === '/districts') {
+    const state = await loadState(env, chatId);
+    state.district = null;
+    state.tahasil = null;
+    state.searchQuery = '';
+    state.awaitingSearchFor = null;
+    state.page = 0;
+    await saveState(env, chatId, state);
+    await renderCurrentView(env, chatId, null, state, true);
+    return;
+  }
+
+  if (text.startsWith('/pick ')) {
+    const key = text.slice(6).trim();
+    const parts = key.split('/');
+    if (parts.length === 3 && (catalog.villages[`${parts[0]}/${parts[1]}`] || []).some(([v]) => v === parts[2])) {
+      const state = await loadState(env, chatId);
+      state.district = parts[0];
+      state.tahasil = parts[1];
+      state.awaitingSearchFor = null;
+      if (!state.selected.includes(key) && !state.selected.includes(`TAHASIL:${parts[0]}/${parts[1]}`)) {
+        state.selected.push(key);
+      }
+      await saveState(env, chatId, state);
+      await renderCurrentView(env, chatId, null, state, true);
+      return;
+    }
+  }
+
+  const state = await loadState(env, chatId);
+  if (state.awaitingSearchFor || (state.district && state.tahasil && text && !text.startsWith('/'))) {
+    const targetDt = state.awaitingSearchFor || `${state.district}/${state.tahasil}`;
+    const [dCode, tCode] = targetDt.split('/');
+    state.district = dCode;
+    state.tahasil = tCode;
+    state.searchQuery = text;
+    state.awaitingSearchFor = null;
+    state.page = 0;
+    await saveState(env, chatId, state);
+    await renderCurrentView(env, chatId, null, state, true);
+    return;
+  }
+
+  await renderCurrentView(env, chatId, null, state, true);
+}
+
+async function handleInlineQuery(env, inlineQuery) {
+  if (!isAuthorized(inlineQuery.from?.id, env)) {
+    await tg(env, 'answerInlineQuery', { inline_query_id: inlineQuery.id, results: [], cache_time: 1 });
+    return;
+  }
+  const hits = searchGlobalVillages(inlineQuery.query, 25);
+  const results = hits.map((hit, idx) => ({
+    type: 'article',
+    id: `${idx}_${hit.key}`,
+    title: formatPlaceLabel(hit.vCode, hit.odia, hit.english, true),
+    description: hit.context,
+    input_message_content: {
+      message_text: `/pick ${hit.key}`,
+    },
+  }));
+  await tg(env, 'answerInlineQuery', {
+    inline_query_id: inlineQuery.id,
+    results,
+    cache_time: 5,
+    is_personal: true,
+  });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (request.method === 'GET' && url.pathname === '/health') {
+      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (request.method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    if (env.TELEGRAM_WEBHOOK_SECRET) {
+      const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
+      if (secret !== env.TELEGRAM_WEBHOOK_SECRET) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+    }
+    const update = await request.json();
+    if (update.callback_query) {
+      await handleCallback(env, update.callback_query);
+    } else if (update.inline_query) {
+      await handleInlineQuery(env, update.inline_query);
+    } else if (update.message) {
+      await handleMessage(env, update.message);
+    }
+    return new Response('OK', { status: 200 });
+  },
+};

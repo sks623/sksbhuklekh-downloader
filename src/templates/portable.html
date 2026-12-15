@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bhulekh · Designed by SKS</title><link rel="stylesheet" href="/static/portable.css"></head>
+<body data-job-state="idle">
+<svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7Z" fill="currentColor" stroke="none"/><circle cx="12" cy="9" r="2.5" fill="var(--surface)" stroke="none"/></symbol>
+<symbol id="i-building" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5H3Zm2 3v8m7-8v8m7-8v8M3 21h18M3 9h18"/></symbol>
+<symbol id="i-workers" viewBox="0 0 24 24"><circle cx="12" cy="7" r="3"/><path d="M6 21v-3a6 6 0 0 1 12 0v3M4 10a2.5 2.5 0 1 1 0-5m16 5a2.5 2.5 0 1 0 0-5M2 20v-3a5 5 0 0 1 3-4m17 7v-3a5 5 0 0 0-3-4"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+<symbol id="i-play" viewBox="0 0 24 24"><path d="m9 5 10 7-10 7V5Z"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 20h17l2-12H10L8 5H3v15Zm0-10h17"/></symbol>
+</svg>
+<header class="topbar"><div class="topbar-inner"><span class="credit">Designed by SKS</span><span class="wordmark">Bhulekh</span></div></header>
+<main>
+<div class="sessionbar"><label class="sr-only" for="sessions">Session</label><select id="sessions" aria-label="Session"><option value="">New session</option></select><button id="new" class="quiet">New session</button><div class="session-actions"><button id="resume" class="secondary" disabled>Resume</button><button id="retry" class="secondary" disabled>Retry unresolved</button></div></div>
+<div id="message" role="status" aria-live="polite" hidden></div>
+<div id="startupRecovery" class="startup-recovery" hidden><p id="startupFolder" class="saved-path"></p><p class="hint">Use the running Bhulekh window, or close it and retry. Saved sessions become available when this folder opens.</p><div class="actions"><a id="openRunning" class="secondary button" hidden>Open running application</a><button id="retryStartup" class="secondary">Retry connection</button></div></div>
+<section class="configuration" aria-label="Scraping configuration">
+<div class="controls">
+<label class="field" for="district"><svg class="field-icon"><use href="#i-pin"/></svg><span class="field-content"><span class="field-title">District</span><select id="district"><option value="">Select district</option></select></span></label>
+<label class="field" for="tahasil"><svg class="field-icon"><use href="#i-building"/></svg><span class="field-content"><span class="field-title">Tahasil</span><select id="tahasil" disabled><option value="">Select tahasil</option></select></span></label>
+<label class="field" for="workers"><svg class="field-icon workers-icon"><use href="#i-workers"/></svg><span class="field-content"><span class="field-title">No. of workers</span><select id="workers" aria-label="No. of workers"></select></span></label>
+</div>
+<div class="search-field"><svg><use href="#i-search"/></svg><input id="search" type="search" placeholder="Search village in English, Odia, or by code…" aria-label="Search villages"></div>
+<div class="selectionbar"><div class="selection-actions"><button id="all" class="quiet">Select all</button><button id="clear" class="quiet">Deselect all</button></div><span id="selected" aria-live="polite">0 selected</span></div>
+<div id="villages" class="villages" aria-label="Village selection"></div>
+<div class="list-foot"><span id="count"></span><span>Names and codes from Bhulekh</span></div>
+<fieldset class="export-choice"><legend>Excel files</legend><label><input name="outputMode" type="radio" value="combined" checked><span>All villages in one file</span></label><label><input name="outputMode" type="radio" value="per_village"><span>One file per village</span></label></fieldset>
+<button id="start" class="primary wide" disabled><svg id="startIcon"><use href="#i-play"/></svg><span id="startLabel">Start scraping</span><span id="startSpinner" class="spinner" hidden aria-hidden="true"></span></button>
+<div class="below-action"><span>7 simultaneous browsers by default. Maximum 15.</span><span>Fresh records are reused for three calendar months.</span></div>
+</section>
+<section class="output-panel" aria-label="Session output"><div id="runContent" hidden>
+<div class="statushead"><div class="run-heading"><span id="stateDot" class="state-dot"></span><span id="stage"></span></div><div class="actions"><button id="pause" class="secondary" disabled>Pause</button><button id="stop" class="secondary" disabled>Stop</button></div></div>
+<div class="metrics"><div><strong id="assigned">0</strong><span>Assigned khatas</span></div><div><strong id="saved">0</strong><span>Newly saved</span></div><div><strong id="reused">0</strong><span>Reused fresh</span></div><div><strong id="remaining">0</strong><span>Remaining</span></div><div><strong id="unresolved">0</strong><span>Unresolved</span></div></div>
+<div id="progress" class="progress-track" role="progressbar" aria-label="Saved or reused khatas" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill"></div></div><p id="discovery" class="hint"></p>
+<div class="tablewrap"><table><thead><tr><th>Worker</th><th>Village / khata</th><th>Activity</th><th>Assigned</th><th>Saved</th><th>Remaining</th><th>Restarts</th><th>Last activity · IST</th></tr></thead><tbody id="lanes"></tbody></table></div>
+<div id="exportArea" class="export-area" hidden><div class="export-heading"><span id="exportCaption">Excel files</span><div class="actions"><button id="prepareExport" class="secondary">Prepare files</button><button id="openFolder" class="secondary" hidden><svg><use href="#i-folder"/></svg>Open folder</button><a id="downloadBundle" class="secondary button" hidden>Download all files</a></div></div><p id="exportStatus" class="hint" aria-live="polite"></p><p id="exportFolder" class="saved-path"></p><div id="exportFiles"></div></div>
+<details id="activity"><summary>Recent activity</summary><div id="logs" class="logs"></div></details>
+</div></section>
+<footer>Portable JSON data stays beside the application. Close the app before copying its folder to another computer.</footer>
+</main><script src="/static/portable.js"></script></body></html>
