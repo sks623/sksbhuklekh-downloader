@@ -37,12 +37,21 @@ concurrency:
 
 jobs:
   scrape:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Notify Telegram runner started
+        if: inputs.chat_id != '' && inputs.status_message_id != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText" \
+            -H "Content-Type: application/json" \
+            -d "{\"chat_id\":\"${{ inputs.chat_id }}\",\"message_id\":${{ inputs.status_message_id }},\"text\":\"⚙️ Cloud runner started (Ubuntu 24.04). Setting up Playwright Chromium...\"}" > /dev/null || true
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -86,6 +95,13 @@ jobs:
             --export-mode "${{ inputs.export_mode }}" \
             --chat-id "${{ inputs.chat_id }}" \
             --status-message-id "${{ inputs.status_message_id }}"
+
+      - name: Notify Telegram on workflow setup failure
+        if: failure() && inputs.chat_id != '' && inputs.status_message_id != ''
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          python -c "import os; from cloud.run_scrape import TelegramNotifier; n = TelegramNotifier(os.environ['TELEGRAM_BOT_TOKEN'], '${{ inputs.chat_id }}'); n.edit_message('${{ inputs.status_message_id }}', '❌ Cloud worker failed during setup/scrape. Check GitHub Actions run ${{ github.run_id }}.')"
 
       - name: Upload export artifact backup
         if: always()
