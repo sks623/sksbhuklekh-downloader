@@ -1,4 +1,5 @@
 name: Bhulekh Cloud Scrape
+run-name: Bhulekh ${{ inputs.job_id }} / ${{ inputs.generation }}
 
 on:
   workflow_dispatch:
@@ -8,106 +9,109 @@ on:
         required: true
         type: string
       workers:
-        description: "Concurrent headless Chromium workers (1-15)"
-        required: false
+        description: "Browser workers (1–15, or 20 with experimental mode)"
         default: "7"
         type: string
       export_mode:
-        description: "Export layout (per_village or combined)"
-        required: false
-        default: "per_village"
+        description: "Export layout"
+        default: per_village
         type: choice
-        options:
-          - per_village
-          - combined
+        options: [per_village, combined]
       chat_id:
-        description: "Telegram chat ID to push progress and exported files"
-        required: false
-        default: ""
+        description: "Telegram chat ID"
         type: string
       status_message_id:
-        description: "Telegram status message ID to update live"
-        required: false
-        default: ""
+        description: "Telegram status message ID"
         type: string
+      job_id:
+        description: "Telegram coordinator job ID"
+        type: string
+      generation:
+        description: "Telegram coordinator generation"
+        default: "1"
+        type: string
+      resume_session:
+        description: "Committed session UUID"
+        type: string
+      operation:
+        description: "Cloud operation"
+        default: scrape
+        type: choice
+        options: [scrape, files, retry]
+      experimental_workers:
+        description: "Opt into up to 20 workers and failure cooldowns"
+        type: boolean
+        default: false
 
+# The shared Drive checkpoint index has a single writer.
 concurrency:
   group: bhulekh-drive-writer
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   scrape:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Set the job deadline
+        run: echo "BHULEKH_CUTOFF_AT=$(($(date +%s) + 325 * 60))" >> "$GITHUB_ENV"
 
-      - name: Notify Telegram runner started
-        if: inputs.chat_id != '' && inputs.status_message_id != ''
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: |
-          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText" \
-            -H "Content-Type: application/json" \
-            -d "{\"chat_id\":\"${{ inputs.chat_id }}\",\"message_id\":${{ inputs.status_message_id }},\"text\":\"⚙️ Cloud runner started (Ubuntu 24.04). Setting up Playwright Chromium...\"}" > /dev/null || true
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
+          cache: pip
 
       - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt
 
-      - name: Install rclone for Google Drive sync
+      - name: Install rclone
         run: |
           sudo apt-get update
           sudo apt-get install -y rclone
 
-      - name: Cache Playwright Chromium
-        id: playwright-cache
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
-      - name: Install Playwright Chromium and system libraries
-        run: |
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
-          python -m playwright install-deps chromium
+      - name: Install matching Chromium and system libraries
+        run: python -m playwright install --with-deps chromium
 
-      - name: Run headless Bhulekh scrape and push to Drive + Telegram
+      - name: Run headless scraper
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
           GDRIVE_REMOTE_BASE: ${{ secrets.GDRIVE_REMOTE_BASE }}
+          GDRIVE_EXPORT_FOLDER_URL: ${{ vars.GDRIVE_EXPORT_FOLDER_URL }}
+          BHULEKH_CONTROL_URL: ${{ vars.BHULEKH_CONTROL_URL }}
+          BHULEKH_CONTROL_TOKEN: ${{ secrets.BHULEKH_CONTROL_TOKEN }}
+          BHULEKH_VILLAGES: ${{ inputs.village_keys }}
+          BHULEKH_WORKERS: ${{ inputs.workers }}
+          BHULEKH_EXPORT_MODE: ${{ inputs.export_mode }}
+          BHULEKH_CHAT_ID: ${{ inputs.chat_id }}
+          BHULEKH_MESSAGE_ID: ${{ inputs.status_message_id }}
+          BHULEKH_JOB_ID: ${{ inputs.job_id }}
+          BHULEKH_GENERATION: ${{ inputs.generation }}
+          BHULEKH_RESUME: ${{ inputs.resume_session }}
+          BHULEKH_OPERATION: ${{ inputs.operation }}
+          BHULEKH_EXPERIMENTAL: ${{ inputs.experimental_workers }}
         run: |
-          python -m cloud.run_scrape \
-            --villages "${{ inputs.village_keys }}" \
-            --workers "${{ inputs.workers }}" \
-            --export-mode "${{ inputs.export_mode }}" \
-            --chat-id "${{ inputs.chat_id }}" \
-            --status-message-id "${{ inputs.status_message_id }}"
-
-      - name: Notify Telegram on workflow setup failure
-        if: failure() && inputs.chat_id != '' && inputs.status_message_id != ''
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: |
-          python -c "import os; from cloud.run_scrape import TelegramNotifier; n = TelegramNotifier(os.environ['TELEGRAM_BOT_TOKEN'], '${{ inputs.chat_id }}'); n.edit_message('${{ inputs.status_message_id }}', '❌ Cloud worker failed during setup/scrape. Check GitHub Actions run ${{ github.run_id }}.')"
-
-      - name: Upload export artifact backup
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bhulekh-exports-${{ github.run_id }}
-          path: portable_data/exports/
-          retention-days: 14
-          if-no-files-found: ignore
+          args=(
+            --villages "$BHULEKH_VILLAGES" --workers "$BHULEKH_WORKERS"
+            --export-mode "$BHULEKH_EXPORT_MODE" --chat-id "$BHULEKH_CHAT_ID"
+            --status-message-id "$BHULEKH_MESSAGE_ID"
+            --job-id "$BHULEKH_JOB_ID" --generation "$BHULEKH_GENERATION"
+            --resume-session "$BHULEKH_RESUME" --cutoff-at "$BHULEKH_CUTOFF_AT"
+          )
+          case "$BHULEKH_OPERATION" in
+            files) args+=(--export-only) ;;
+            retry) args+=(--retry-unresolved) ;;
+          esac
+          if [[ "$BHULEKH_EXPERIMENTAL" == "true" ]]; then
+            args+=(--experimental-workers)
+          fi
+          python -m cloud.run_scrape "${args[@]}"

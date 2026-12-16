@@ -1,99 +1,33 @@
-# Cloud Setup Guide: Cloudflare Worker + Private GitHub + Google Drive + Telegram
+# Bhulekh cloud downloads
 
-This cloud layer operates the existing **Bhulekh Portable v4.0.0** engine from GitHub Actions and Telegram without modifying any core files under `src/`.
+Telegram is the interface. A Cloudflare Worker receives commands, a Durable Object coordinates one Drive writer, and GitHub Actions runs the existing portable Playwright scraper. Google Drive stores the durable library. The public repository uses a standard Ubuntu 24.04 runner and the desktop application defaults to seven workers.
 
-## Architecture Summary
-1. **Cloudflare Worker (`cloud/cloudflare/`)**: Always-on Telegram webhook (free tier). Displays all 30 Districts → Tahasils → Searchable Villages (English, Odia, and code), defaults export layout to **Per-Village** (`per_village`, toggleable to `combined`), and dispatches runs to your private GitHub repository.
-2. **Private GitHub Repository + Actions (`.github/workflows/scrape.yml`)**: Checks out the minimal ~13 MB repository, installs Linux Playwright Chromium, syncs cached village data from your Google Drive, runs `cloud/run_scrape.py` (which calls `PortableController` + `prepare_exports`), syncs updated `portable_data/` back to Google Drive, and sends the exported Excel/ZIP directly to the Telegram chat.
-3. **Google Drive Isolation**: By pinning `rclone` with `scope = drive.file` and `root_folder_id = <FOLDER_ID>`, the cloud worker can access **only** your dedicated `BhulekhPortable` folder and nothing else in your Google Drive. Telegram users only receive exported files in Telegram and never receive Drive credentials.
+## Configure Drive and the bot
 
----
+1. Create a dedicated private Drive folder. Create a personal OAuth client for rclone, select `drive.file` where suitable and configure `root_folder_id` for the dedicated folder. Confirm that the app can access the folder. If migrating older records, copy the existing `portable_data` files into the configured remote base before the first run. Records require their JSONL files with identity and timestamp metadata.
+2. In GitHub Actions secrets set `GDRIVE_RCLONE_CONF` to the required rclone remote config and `TELEGRAM_BOT_TOKEN` to the BotFather token. Optionally set `GDRIVE_REMOTE_BASE` to override `gdrive:portable_data`. The runner tests both read and write access before scraping and uses the existing three-calendar-month expiry logic in IST. Keep the Drive folder private.
+3. In `cloud/cloudflare`, update the existing KV binding if necessary. The `jobs-v1` Wrangler migration creates the SQLite-backed `JOBS` Durable Object. Set `TELEGRAM_ALLOWED_CHAT_IDS` in Wrangler configuration to a comma-separated list of private operator chat IDs. Configure `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PAT` (this repository, Actions read/write), `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_WEBHOOK_SECRET` using Worker secrets.
+4. Set `BHULEKH_CONTROL_TOKEN` to the same random secret in both Worker and GitHub Actions secret settings. Set the GitHub Actions variable `BHULEKH_CONTROL_URL` to the Worker base HTTPS URL. Set `GDRIVE_EXPORT_FOLDER_URL` as an optional Actions variable for the private Drive folder URL. Its Google sharing permissions still apply.
+5. Deploy the Worker and its migration with `npx wrangler deploy` from `cloud/cloudflare`. Register the Telegram webhook at the Worker's `/webhook` path with the Webhook secret. Enable bot inline mode through BotFather if using inline search.
+6. With a small village selection, wait for successful export, repeat the selection, and check the second card reports **Already up to date**. Tap **Get files** to retrieve the cached export. Test **Stop**, **Resume**, and **Force stop** before launching a large selection.
 
-## Step 1: Create Your Private GitHub Repository & Upload Minimal Files
-1. Create a **private** repository on GitHub (e.g. `bhulekh-portable-cloud`).
-2. Verify `.gitignore` excludes `dist/`, `outputs/`, `build/`, `assets/`, `archive/`, `database/`, `handoff/`, `portable_data/`, `odisha_bhulekh_codes.xlsx`, and `Minimal Village *.png`.
-3. Initialize git and push (~13–15 MB total):
-   ```powershell
-   git init
-   git add .
-   git commit -m "Initial Bhulekh Portable cloud setup"
-   git branch -M main
-   git remote add origin https://github.com/<YOUR_USER>/<YOUR_REPO>.git
-   git push -u origin main
-   ```
+## Downloads and recovery
 
----
+- **Start download** submits the selected villages and clears the selection for your next job. It discovers the current khata list and scrapes missing, expired, or unverified records. A fresh cached record is reused. **Get files** creates the requested export from durable records without scraper calls.
+- **Stop** requests a graceful stop, then saves the checkpoint. **Force stop** requests cancellation of the identified GitHub run and can lose everything since the last confirmed checkpoint. **Resume** continues the stopped queue from its saved checkpoint. **Start again** uses the same villages with a fresh queue and reuses any saved records. **New session** clears the stopped queue and opens the village picker with an empty selection. Saved Drive records are available to all subsequent sessions. **Retry unresolved** reopens a partial completion.
+- The runner checkpoints settled sessions about every 30 minutes and queues another GitHub job after 325 minutes. There is one active writer per Drive library. When an outage, storage error, or unexpected termination interrupts work, check the GitHub run summary and use Resume if a confirmed checkpoint exists. A manual GitHub dispatch without a coordinator pauses at the cutoff and needs an explicit resume dispatch.
+- Checkpoints use `checkpoint-index-v1.json` and immutable files in `checkpoint-blobs-v1`. Back up both together. Do not edit them while jobs are active. Old checkpoint blobs are retained and count toward Drive storage. Generated Excel and ZIP files go under `generated-exports/<session-id>` and files older than 30 days are cleaned up after a subsequent export. The records are retained independently. An oversized export is available in the private Drive folder. The public repository does not publish exports as workflow artifacts.
 
-## Step 2: Create the Telegram Bot
-1. Message `@BotFather` on Telegram and run `/newbot` to obtain `TELEGRAM_BOT_TOKEN`.
-2. Run `/setinline` in `@BotFather` and enable inline queries for your bot (powers the `🔎 Inline Search` button).
+## Cloud Run pilot
 
----
+Build from the repository root with `docker build -f cloud/Dockerfile -t bhulekh-cloud-pilot .`. The Linux x86-64 image uses Debian Chromium with a Playwright 1.58 browser self-test during build. Use a Cloud Run **Job** with one task, Linux x86-64, and zero platform retries during the pilot. Supply Drive settings through Secret Manager, and point the pilot to a **separate Drive remote base**. A separate base avoids concurrent writes and makes repeatable comparisons possible. The pilot runs the same CLI without Telegram coordination.
 
-## Step 3: Create an Isolated Google Drive Folder & `rclone` Config
-1. In Google Drive, create a dedicated folder named **`BhulekhPortable`**, open it, and copy its **Folder ID** from the URL (`https://drive.google.com/drive/folders/<FOLDER_ID>`).
-2. Create an `rclone` Google Drive remote locally (`rclone config`) using your own OAuth Client ID/Secret (or `rclone authorize "drive"`), choosing:
-   - `scope`: `drive.file` (restricts access strictly to files/folders created by this app/config)
-   - `root_folder_id`: `<FOLDER_ID>` (pins the remote root exclusively to `BhulekhPortable`)
-3. Optionally seed your existing local `portable_data/` into that Drive folder once:
-   ```powershell
-   rclone copy "portable_data" "gdrive:portable_data" --exclude ".writer.lock" --exclude "*.tmp*"
-   ```
-4. Copy the `[gdrive]` section from `rclone config file` (it should look like below) for GitHub Secrets:
-   ```ini
-   [gdrive]
-   type = drive
-   scope = drive.file
-   root_folder_id = <FOLDER_ID>
-   client_id = <YOUR_OAUTH_CLIENT_ID>
-   client_secret = <YOUR_OAUTH_CLIENT_SECRET>
-   token = {"access_token":"...","token_type":"Bearer","refresh_token":"...","expiry":"..."}
-   ```
+For a pilot start with 4 vCPUs and 16 GiB at seven workers. Use the same village sets and equivalent initial snapshots to compare 7, 15, and 20; use 8 vCPUs and 16 GiB for the 20-worker run. Supply CLI args as separate arguments, for example `--villages`, `6/3/503`, `--workers`, `20`, `--experimental-workers`. Compare elapsed time, saved khatas per minute, CPU, memory, throttling, and unresolved counts. Set a job timeout appropriate for the test and inspect the charges before increasing it. Keep Telegram dispatch on GitHub until the pilot demonstrates a benefit and Cloud Run is wired into the same coordinator. The image alone does not route bot commands to Cloud Run.
 
----
+## Local checks
 
-## Step 4: Configure Private GitHub Secrets
-In your GitHub repository → **Settings → Secrets and variables → Actions**, add:
-- `TELEGRAM_BOT_TOKEN`: Your BotFather token.
-- `GDRIVE_RCLONE_CONF`: The complete `[gdrive]` config block from Step 3.
-- `GDRIVE_REMOTE_BASE` *(optional)*: Defaults to `gdrive:portable_data`.
-
-Also create a fine-grained GitHub Personal Access Token (`GITHUB_PAT`) scoped **only** to this repository with **Actions: Read and write** permission.
-
----
-
-## Step 5: Deploy the Cloudflare Worker
-1. Install Node.js (v18+) and deploy from `cloud/cloudflare`:
-   ```powershell
-   cd cloud/cloudflare
-   npm install
-   npx wrangler kv namespace create BOT_STATE
-   ```
-2. Paste the returned KV `id` into `cloud/cloudflare/wrangler.toml`.
-3. Set encrypted Worker secrets:
-   ```powershell
-   npx wrangler secret put TELEGRAM_BOT_TOKEN
-   npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
-   npx wrangler secret put GITHUB_PAT
-   npx wrangler secret put GITHUB_OWNER
-   npx wrangler secret put GITHUB_REPO
-   ```
-   *(Generate any random string for `TELEGRAM_WEBHOOK_SECRET`, e.g. `openssl rand -hex 24`.)*
-4. Deploy the worker:
-   ```powershell
-   npx wrangler deploy
-   ```
-5. Register the Telegram webhook (replace placeholders):
-   ```powershell
-   curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" `
-     -H "Content-Type: application/json" `
-     -d '{"url":"https://<YOUR_WORKER>.workers.dev/webhook","secret_token":"<TELEGRAM_WEBHOOK_SECRET>"}'
-   ```
-
----
-
-## Step 6: Use from Telegram
-1. Send `/start` to your bot in Telegram.
-2. Tap a **District** → tap a **Tahasil**.
-3. Browse pages, tap **🔍 Search in Chat** (or **🔎 Inline Search**) to search by English name, Odia name, or village code, select one or more villages (or **☑️ Select All**), optionally adjust **Workers (1–15, default 7)** or **Mode (Per-Village default / Combined)**, and tap **🚀 Start Download**.
-4. The GitHub Actions cloud worker will pull cached data from `BhulekhPortable/portable_data`, scrape missing/expired khatas, save the updated `portable_data/` structure back to Google Drive, and push the Excel/ZIP file straight to Telegram.
+```sh
+python -m pytest tests/test_portable.py tests/test_portable_processes.py tests/test_presentation.py tests/test_web_upload.py tests/test_cloud_telegram.py -q
+node --check cloud/cloudflare/src/worker.js
+node --test cloud/cloudflare/src/jobs.test.js
+```

@@ -36,9 +36,18 @@ class PortableConfig:
     health_backoff: float = 15
     health_timeout: float = 15
 
+    experimental_workers: int = 0
+
     def validate(self):
-        if not isinstance(self.workers,int) or not 1 <= self.workers <= 15: raise ValueError('Worker count must be an integer between 1 and 15')
-        if any(not math.isfinite(v) or v <= 0 for v in asdict(self).values()): raise ValueError('Deadlines and recycle count must be finite and positive')
+        if self.experimental_workers not in (0, 1):
+            raise ValueError('Experimental workers must be enabled or disabled')
+        limit = 20 if self.experimental_workers else 15
+        if type(self.workers) is not int or not 1 <= self.workers <= limit:
+            raise ValueError(f'Worker count must be an integer between 1 and {limit}')
+        deadlines = {key: value for key, value in asdict(self).items()
+                     if key not in ('experimental_workers', 'workers')}
+        if any(not math.isfinite(value) or value <= 0 for value in deadlines.values()):
+            raise ValueError('Deadlines and recycle count must be finite and positive')
 
 
 class PortableController:
@@ -271,6 +280,7 @@ class PortableController:
 
     async def _lane(self,lane):
         browser = None; successes = 0; launch_failures = 0
+        transient_failures = 0
         self.lanes[lane] = {'phase':'waiting','saved':0,'restarts':0,'last_progress':now(),'current':None,'fetch_seconds':0.0,'save_seconds':0.0}
         while self.session['status']=='running':
             self.dispatcher.retry_ready()
@@ -295,7 +305,8 @@ class PortableController:
                 row.update(phase='fetching',last_progress=now())
                 dispatched=True
                 fetch_start=time.monotonic()
-                data = await browser.call('fetch',{'village':task['village'],'khata':task['khata'],'request_value':task.get('request_value'),'timeout':self.session['config']['record_timeout']},timeout=self.session['config']['record_timeout'])
+                data = await browser.call('fetch',{'village':task['village'],'khata':task['khata'],'request_value':task.get('request_value'),'timeout':self.session['config']['record_timeout'],
+                    'respect_retry_after':self.session['config'].get('experimental_workers',False)},timeout=self.session['config']['record_timeout'])
                 row['fetch_seconds']+=time.monotonic()-fetch_start
                 if task['token']!=token: continue
                 task['status']='saving'; row['phase']='saving'
@@ -309,6 +320,7 @@ class PortableController:
                 row.update(last_progress=now(),phase='ready',current=None)
                 await self.persist()
                 self.failures=[]
+                transient_failures = 0
             except asyncio.CancelledError:
                 if task['status'] not in ('done','reused'):
                     if task['status'] in ('inflight','saving') and self.session['status']!='running':
@@ -348,9 +360,21 @@ class PortableController:
                         break
                     row['phase']='backoff'
                     await asyncio.sleep(min(launch_failures,3))
-                else:
+                elif not str(exc).startswith('PortalThrottle: '):
                     await self._check_outage(lane,task)
                 await self.persist()
+                message = str(exc)
+                throttled = message.startswith('PortalThrottle: ')
+                transient = (throttled or isinstance(exc, TimeoutError) or 'net::ERR_' in message or
+                             message.startswith(('PortalError:', 'TimeoutError:', 'Subprocess')))
+                if (dispatched and transient and self.session['status'] == 'running' and
+                        self.session['config'].get('experimental_workers') and
+                        task['status'] in ('deferred', 'unresolved')):
+                    transient_failures += 1
+                    row['phase'] = 'backoff'
+                    retry_after = int(message.split(': ', 1)[1]) if throttled else 0
+                    delay = 60 if transient_failures == 1 else 120
+                    await asyncio.sleep(max(delay, retry_after))
         await self._discard(lane)
         self.lanes[lane]['phase']='disabled' if lane in self.session.get('disabled_workers',[]) else 'finished'
 

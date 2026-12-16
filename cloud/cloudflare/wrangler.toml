@@ -9,7 +9,15 @@ binding = "BOT_STATE"
 id = "5718d9033f4e4b83ac2a90699089cb3a"
 
 [vars]
-# Optional comma-separated chat IDs. Leave empty so anyone with the bot username can use it.
+# Set comma-separated private operator chat IDs to enable download controls.
 TELEGRAM_ALLOWED_CHAT_IDS = ""
 GITHUB_BRANCH = "main"
 WORKFLOW_FILE = "scrape.yml"
+
+[[durable_objects.bindings]]
+name = "JOBS"
+class_name = "Jobs"
+
+[[migrations]]
+tag = "jobs-v1"
+new_sqlite_classes = ["Jobs"]

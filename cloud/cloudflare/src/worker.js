@@ -1,4 +1,6 @@
 import catalog from './catalog_index.js';
+import { jobCommand } from './jobs.js';
+export { Jobs } from './jobs.js';
 
 const VILLAGE_PAGE_SIZE = 10;
 const TAHASIL_PAGE_SIZE = 16;
@@ -283,22 +285,49 @@ async function loadState(env, chatId) {
   } else {
     raw = MEMORY_FALLBACK.get(key) || null;
   }
-  if (!raw) return defaultState();
-  try {
-    return { ...defaultState(), ...JSON.parse(raw) };
-  } catch {
-    return defaultState();
+  let state = defaultState();
+  if (raw) {
+    try {
+      state = { ...state, ...JSON.parse(raw) };
+    } catch {
+      // Recover a corrupt menu state using the defaults.
+    }
   }
+  if (env.JOBS) {
+    const selection = await jobCommand(env, { action: 'selection', chat: String(chatId) });
+    state.selected = selection.villages;
+    state.selectionRevision = selection.revision;
+    state.loadedSelection = JSON.stringify(selection.villages);
+  }
+  return state;
 }
 
 async function saveState(env, chatId, state) {
   const key = `chat:${chatId}`;
-  const serialized = JSON.stringify(state);
-  if (env?.BOT_STATE) {
+  const { selectionRevision, loadedSelection, ...menu } = state;
+  if (env.JOBS) {
+    if (JSON.stringify(state.selected) !== loadedSelection) {
+      const result = await jobCommand(env, {
+        action: 'select', chat: String(chatId), villages: state.selected, revision: selectionRevision,
+      });
+      if (result.error) return false;
+    }
+    delete menu.selected;
+  }
+  const serialized = JSON.stringify(menu);
+  if (env.BOT_STATE) {
     await env.BOT_STATE.put(key, serialized, { expirationTtl: STATE_TTL_SECONDS });
   } else {
     MEMORY_FALLBACK.set(key, serialized);
   }
+  return true;
+}
+
+function activeControls(id, generation) {
+  return { inline_keyboard: [[
+    { text: 'Stop', callback_data: `job:stop:${id}` },
+    { text: 'Force stop', callback_data: `job:force:${id}:${generation}` },
+  ]] };
 }
 
 async function tg(env, method, payload) {
@@ -312,26 +341,6 @@ async function tg(env, method, payload) {
     console.error(`Telegram ${method} error:`, data);
   }
   return data;
-}
-
-async function dispatchGithubWorkflow(env, inputs) {
-  const branch = env.GITHUB_BRANCH || 'main';
-  const workflow = env.WORKFLOW_FILE || 'scrape.yml';
-  const url = `https://api.github.com/repos/${env.GITHUB_OWNER}/${env.GITHUB_REPO}/actions/workflows/${workflow}/dispatches`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${env.GITHUB_PAT}`,
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'bhulekh-telegram-worker',
-      'X-GitHub-Api-Version': '2022-11-28',
-    },
-    body: JSON.stringify({ ref: branch, inputs }),
-  });
-  if (!resp.ok) {
-    const body = await resp.text();
-    throw new Error(`GitHub dispatch failed (${resp.status}): ${body}`);
-  }
 }
 
 async function renderCurrentView(env, chatId, messageId, state, asNewMessage = false) {
@@ -363,6 +372,31 @@ async function handleCallback(env, query) {
   }
 
   const data = query.data || '';
+  const jobAction = /^job:(stop|force|resume|restart|new|retry|files):([a-f0-9]{32})(?::(\d{1,9}))?$/.exec(data);
+  if (jobAction) {
+    const [, action, id, generation] = jobAction;
+    const owner = String(query.from.id);
+    if (!(env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim() || !isAuthorized(owner, env)) {
+      await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Operator access required.' });
+      return;
+    }
+    const command = { id, owner, chat: String(chatId) };
+    const result = await jobCommand(env, { ...command, action, generation: Number(generation) });
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id,
+      show_alert: Boolean(result.error),
+      text: result.error || (['stop', 'force'].includes(action) ? 'Stop requested.' : undefined) });
+    if (result.error) return;
+    if (action === 'new') {
+      const menu = await loadState(env, chatId);
+      await renderCurrentView(env, chatId, null, menu, true);
+    } else if (['resume', 'restart', 'retry', 'files'].includes(action) && messageId) {
+      await tg(env, 'editMessageText', {
+        chat_id: chatId, message_id: messageId, text: 'Bhulekh · Queued on GitHub',
+        reply_markup: activeControls(id, result.generation),
+      });
+    }
+    return;
+  }
   if (data === 'noop') {
     await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
     return;
@@ -457,38 +491,34 @@ async function handleCallback(env, query) {
       });
       return;
     }
-    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Starting cloud download...' });
-    const statusMsg = await tg(env, 'sendMessage', {
-      chat_id: chatId,
-      text:
-        `⏳ Queued on GitHub Cloud Worker...\n` +
-        `Villages: ${selectionCount(state)} | Workers: ${state.workers} | Mode: ${state.exportMode}\n` +
-        `Waiting for runner startup...`,
-    });
-    const statusMsgId = statusMsg?.result?.message_id ? String(statusMsg.result.message_id) : '';
-    try {
-      await dispatchGithubWorkflow(env, {
-        village_keys: state.selected.join(','),
-        workers: String(state.workers),
-        export_mode: state.exportMode,
-        chat_id: String(chatId),
-        status_message_id: statusMsgId,
-      });
-    } catch (err) {
-      if (statusMsgId) {
-        await tg(env, 'editMessageText', {
-          chat_id: chatId,
-          message_id: Number(statusMsgId),
-          text: `❌ Could not start cloud worker: ${err.message}`,
-        });
-      }
+    const owner = String(query.from.id);
+    if (!(env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim() || !isAuthorized(owner, env)) {
+      await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Operator access required.' });
+      return;
     }
+    await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Submitting download…' });
+    const id = crypto.randomUUID().replaceAll('-', '');
+    const statusMsg = await tg(env, 'sendMessage', {
+      chat_id: chatId, text: `Bhulekh · Queued\n${selectionCount(state)} villages · ${state.workers} workers`,
+      reply_markup: activeControls(id, 1),
+    });
+    const statusMsgId = statusMsg?.result?.message_id;
+    if (!statusMsgId) return;
+    const result = await jobCommand(env, { action: 'start', id, owner, chat: String(chatId),
+      revision: state.selectionRevision, inputs: { workers: String(state.workers), export_mode: state.exportMode,
+      chat_id: String(chatId), status_message_id: String(statusMsgId),
+    } });
+    if (result.error) await tg(env, 'editMessageText', {
+      chat_id: chatId, message_id: statusMsgId, text: result.error, reply_markup: { inline_keyboard: [] },
+    });
+    await renderCurrentView(env, chatId, messageId, await loadState(env, chatId));
     return;
   }
 
-  await saveState(env, chatId, state);
-  await tg(env, 'answerCallbackQuery', { callback_query_id: query.id });
-  await renderCurrentView(env, chatId, messageId, state, false);
+  const saved = await saveState(env, chatId, state);
+  await tg(env, 'answerCallbackQuery', { callback_query_id: query.id,
+    text: saved ? undefined : 'Selection changed. Please tap again.' });
+  await renderCurrentView(env, chatId, messageId, saved ? state : await loadState(env, chatId));
 }
 
 async function handleMessage(env, msg) {
@@ -523,8 +553,9 @@ async function handleMessage(env, msg) {
       if (!state.selected.includes(key) && !state.selected.includes(`TAHASIL:${parts[0]}/${parts[1]}`)) {
         state.selected.push(key);
       }
-      await saveState(env, chatId, state);
-      await renderCurrentView(env, chatId, null, state, true);
+      const saved = await saveState(env, chatId, state);
+      if (!saved) await tg(env, 'sendMessage', { chat_id: chatId, text: 'Selection changed. Please pick the village again.' });
+      await renderCurrentView(env, chatId, null, saved ? state : await loadState(env, chatId), true);
       return;
     }
   }
@@ -572,8 +603,20 @@ async function handleInlineQuery(env, inlineQuery) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === '/runner') {
+      if (request.method !== 'POST' || !env.BHULEKH_CONTROL_TOKEN ||
+          request.headers.get('Authorization') !== `Bearer ${env.BHULEKH_CONTROL_TOKEN}`) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const body = await request.json();
+      if (!['claim', 'poll', 'checkpoint', 'continue', 'finish'].includes(body.action)) {
+        return new Response('Invalid operation', { status: 400 });
+      }
+      const result = await jobCommand(env, { ...body, runner: true });
+      return Response.json(result, { status: result.error ? 409 : 200 });
+    }
     if (request.method === 'GET' && url.pathname === '/health') {
-      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length }), {
+      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length, download_controls: 2 }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }

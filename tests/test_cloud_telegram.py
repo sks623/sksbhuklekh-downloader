@@ -81,6 +81,10 @@ def test_drive_sync_validation_includes_and_exit_codes(tmp_path):
 
     def fake_runner(cmd, **kwargs):
         calls.append(cmd)
+        rules = Path(cmd[cmd.index("--filter-from") + 1]).read_text()
+        assert rules.startswith("- **/.writer.lock\n- **/*.tmp*\n")
+        assert "+ /records/6/3/503/**" in rules
+        assert rules.endswith("- **\n")
         return subprocess.CompletedProcess(cmd, 3, "", "")
 
     code = pull_for_villages(
@@ -90,8 +94,7 @@ def test_drive_sync_validation_includes_and_exit_codes(tmp_path):
         runner=fake_runner,
     )
     assert code == 3
-    assert "--exclude" in calls[0]
-    assert ".writer.lock" in calls[0]
+    assert "--filter-from" in calls[0]
 
     def ok_runner(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -231,3 +234,136 @@ async def test_run_cloud_scrape_orchestrates_controller_and_exports(tmp_path, mo
     assert ("close",) in events
     assert sent_docs and sent_docs[0][0] == export_file
     assert "Per-Village" in format_progress_text({"session": {"status": "running", "stage": "discovery"}, "metrics": {}}, 1, 3, "Per-Village") or True
+
+
+def test_checkpoint_survives_failed_publish_and_restores_in_a_fresh_runner(tmp_path, monkeypatch):
+    import shutil
+
+    from cloud.checkpoints import DriveCheckpoints
+
+    if not shutil.which("rclone"):
+        pytest.skip("rclone is unavailable")
+    remote = f"local:{tmp_path / 'remote'}"
+    config = "[local]\ntype = local\n"
+    village = "6/3/503"
+    session_id = "a" * 32
+    state = f"sessions/{session_id}/state.json"
+    records = f"records/{village}/ror.jsonl"
+    writer = DriveCheckpoints(tmp_path / "initial", [village], config, remote)
+    writer.verify_access()
+    writer.restore()
+    for name, content in [(records, "first download"), (state, "{}")]:
+        dest = writer.root / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content)
+    writer.save(session_id)
+
+    (writer.root / records).write_text("first download\nsecond download")
+    original_run = writer._run
+
+    def fail_index(*args, **kwargs):
+        if args[0] == "copyto" and args[-2:] == (writer.index_path, "--ignore-times"):
+            raise RuntimeError("Interrupted checkpoint")
+        return original_run(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "_run", fail_index)
+        with pytest.raises(RuntimeError, match="Interrupted checkpoint"):
+            writer.save(session_id)
+
+    reader = DriveCheckpoints(tmp_path / "fresh", [village], config, remote)
+    reader.restore(session_id)
+    assert (reader.root / records).read_text() == "first download"
+
+    writer.save(session_id)
+    reader = DriveCheckpoints(tmp_path / "fresh-again", [village], config, remote)
+    reader.restore(session_id)
+    assert (reader.root / records).read_text() == "first download\nsecond download"
+    assert (reader.root / state).is_file()
+
+
+def test_worker_opt_in_and_progress_counts():
+    from src.portable_controller import PortableConfig
+
+    with pytest.raises(ValueError):
+        PortableConfig(workers=20).validate()
+    PortableConfig(workers=20, experimental_workers=1).validate()
+    with pytest.raises(ValueError):
+        PortableConfig(workers=21, experimental_workers=1).validate()
+
+    snapshot = {
+        "session": {"status": "running", "stage": "balanced"},
+        "metrics": {"assigned": 10, "saved": 2, "reused": 4, "remaining": 3, "unresolved": 1,
+                    "villages_discovered": 2, "villages_complete": 1},
+    }
+    status = format_progress_text(snapshot, 2, 30, "combined")
+    assert "60% · 6/10 khatas available" in status
+    assert "2/2 discovered · 1 complete" in status
+    snapshot["metrics"]["provisional"] = True
+    status = format_progress_text(snapshot, 2, 30, "combined")
+    assert "6 of 10 khatas found so far" in status
+    assert "100% · 2/2 villages checked" in status
+
+
+@pytest.mark.asyncio
+async def test_runner_cutoff_publishes_checkpoint_before_handoff(tmp_path, monkeypatch):
+    session_id = "b" * 32
+    events = []
+
+    class Checkpoints:
+        def __init__(self, *_):
+            pass
+
+        def verify_access(self):
+            events.append("verify")
+
+        def restore(self, session):
+            assert session is None
+            events.append("restore")
+
+        def save(self, session):
+            assert session == session_id
+            events.append("save")
+
+    class Control:
+        job_id = "c" * 32
+
+        async def call(self, action, **fields):
+            if action == "checkpoint":
+                assert fields == {"session_id": session_id, "status": "paused"}
+            events.append(action)
+            return {"stop": False, "continued": action == "continue", "generation": 2}
+
+    class Controller:
+        def __init__(self, _):
+            self.status = "running"
+            self.writer = self
+
+        async def open(self):
+            events.append("open")
+
+        async def start(self, *_):
+            events.append("start")
+            return session_id
+
+        def progress(self):
+            return {"session": {"status": self.status}, "metrics": {}, "settling": False}
+
+        def request_stop(self, paused, reason):
+            assert paused
+            self.status = "paused"
+            events.append("pause")
+
+        async def call(self, *_args, **_kwargs):
+            return {"status": self.status}
+
+        async def close(self):
+            events.append("close")
+
+    monkeypatch.setenv("GDRIVE_RCLONE_CONF", "[unused]\ntype = local\n")
+    monkeypatch.setattr("cloud.run_scrape.DriveCheckpoints", Checkpoints)
+    result = await run_cloud_scrape("6/3/503", data_root=tmp_path, control=Control(),
+                                   controller_factory=Controller, cutoff_at=1)
+    assert result["status"] == "continuing"
+    assert events == ["claim", "verify", "restore", "open", "poll", "start", "poll",
+                      "pause", "save", "checkpoint", "continue", "close"]

@@ -81,7 +81,9 @@ def _run_rclone_copy(source, dest, include_lines, config_path, runner=subprocess
     if not shutil.which("rclone") and runner is subprocess.run:
         raise RuntimeError("rclone binary is not installed in PATH")
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as inc:
-        inc.write("\n".join(include_lines) + "\n")
+        inc.write("- **/.writer.lock\n- **/*.tmp*\n")
+        inc.writelines(f"+ {pattern}\n" for pattern in include_lines)
+        inc.write("- **\n")
         inc_path = Path(inc.name)
     try:
         cmd = [
@@ -91,19 +93,15 @@ def _run_rclone_copy(source, dest, include_lines, config_path, runner=subprocess
             str(dest),
             "--config",
             str(config_path),
-            "--include-from",
+            "--filter-from",
             str(inc_path),
-            "--exclude",
-            ".writer.lock",
-            "--exclude",
-            "*.tmp*",
             "--transfers",
             "8",
             "--checkers",
             "8",
             "--create-empty-src-dirs=false",
         ]
-        return runner(cmd, check=False, capture_output=True, text=True)
+        return runner(cmd, check=False, capture_output=True, text=True, timeout=300)
     finally:
         inc_path.unlink(missing_ok=True)
 

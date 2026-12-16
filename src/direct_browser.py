@@ -1,12 +1,18 @@
 """Direct RoR page object; no selection or return navigation per record."""
 import asyncio
+import os
 import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 
 from playwright.async_api import async_playwright
 from src.config.selectors import RorSelectors as S
 from src.ror_parser import parse_ror, validate_identity
 from src.playwright_scraper import BhulekhPlaywrightScraper, PortalError
+
+
+class PortalThrottle(RuntimeError):
+    pass
 
 
 def direct_url(village, khata):
@@ -21,15 +27,26 @@ class DirectBrowser:
 
     async def start(self):
         self.runtime = await async_playwright().start()
-        self.browser = await self.runtime.chromium.launch(headless=True, args=['--disable-blink-features=AutomationControlled'])
+        self.browser = await self.runtime.chromium.launch(
+            headless=True, executable_path=os.environ.get('BHULEKH_CHROMIUM_EXECUTABLE') or None,
+            args=['--disable-blink-features=AutomationControlled'],
+        )
         context = await self.browser.new_context(locale='en-IN', timezone_id='Asia/Kolkata')
         self.page = await context.new_page()
         self.page.on('dialog', lambda d: d.dismiss())
 
-    async def scrape(self, village, khata, timeout, request_value=None):
+    async def scrape(self, village, khata, timeout, request_value=None, respect_retry_after=False):
         start = time.monotonic()
         wire=khata if request_value is None else request_value
-        await self.page.goto(direct_url(village, wire), wait_until='domcontentloaded', timeout=int(timeout * 1000))
+        response = await self.page.goto(direct_url(village, wire), wait_until='domcontentloaded', timeout=int(timeout * 1000))
+        if respect_retry_after and response and response.status in (429, 503):
+            retry_after = response.headers.get('retry-after', '')
+            try:
+                seconds = int(retry_after) if retry_after.isdecimal() else int(
+                    parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                seconds = 0
+            raise PortalThrottle(max(0, seconds))
         if 'BhulekhError' in self.page.url:
             raise PortalError('Bhulekh error page')
         remaining = max(0.001, timeout - (time.monotonic() - start))

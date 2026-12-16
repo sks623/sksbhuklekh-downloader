@@ -1,0 +1,16 @@
+**
+!requirements.txt
+!main.py
+!launcher.py
+!src/
+!src/**
+!data/
+!data/**
+!cloud/
+!cloud/__init__.py
+!cloud/run_scrape.py
+!cloud/checkpoints.py
+!cloud/drive_sync.py
+!cloud/job_control.py
+**/__pycache__/
+**/*.pyc

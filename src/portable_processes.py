@@ -66,7 +66,8 @@ def browser_child(commands, replies, gate):
             if operation == 'start':
                 loop.run_until_complete(browser.start()); result = True
             elif operation == 'fetch':
-                result = loop.run_until_complete(browser.scrape(payload['village'], payload['khata'], payload['timeout'],payload.get('request_value')))
+                result = loop.run_until_complete(browser.scrape(payload['village'], payload['khata'], payload['timeout'],payload.get('request_value'),
+                                                               payload.get('respect_retry_after',False)))
                 if payload.get('capture'):
                     from pathlib import Path
                     Path(payload['capture']).write_text(loop.run_until_complete(browser.page.content()),encoding='utf-8')
