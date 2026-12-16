@@ -13,5 +13,6 @@
 !cloud/drive_sync.py
 !cloud/job_control.py
 !cloud/village_exports.py
+!cloud/cloud_run_worker.py
 **/__pycache__/
 **/*.pyc

@@ -31,7 +31,11 @@ Keep `TELEGRAM_WEBHOOK_SECRET` configured on both the Worker and the Telegram we
 - The runner checkpoints settled sessions about every 30 minutes and queues another GitHub job after 325 minutes. There is one active writer per Drive library. When an outage, storage error, or unexpected termination interrupts work, check the GitHub run summary and use Resume if a confirmed checkpoint exists. A manual GitHub dispatch without a coordinator pauses at the cutoff and needs an explicit resume dispatch.
 - Checkpoints use `checkpoint-index-v1.json` and immutable files in `checkpoint-blobs-v1`. Back up both together. Do not edit them while jobs are active. Old checkpoint blobs are retained and count toward Drive storage. Combined exports, ZIPs and delivery fallbacks go under `generated-exports/<id>`. Use the workflow’s `prune` operation to remove archive files older than 30 days independently of delivery. The village workbooks are outside that cleanup. The records are retained independently. An oversized export is available in the private Drive folder. The public repository does not publish exports as workflow artifacts.
 
-## Cloud Run pilot
+## Cloud Run for simultaneous Telegram downloads
+
+See [Cloud Run deployment](CLOUD_RUN.md) for the parallel public backend.
+
+## Standalone Cloud Run pilot
 
 Build from the repository root with `docker build -f cloud/Dockerfile -t bhulekh-cloud-pilot .`. The Linux x86-64 image uses Debian Chromium with a Playwright 1.58 browser self-test during build. Use a Cloud Run **Job** with one task, Linux x86-64, and zero platform retries during the pilot. Supply Drive settings through Secret Manager, and point the pilot to a **separate Drive remote base**. A separate base avoids concurrent writes and makes repeatable comparisons possible. The pilot runs the same CLI without Telegram coordination.
 

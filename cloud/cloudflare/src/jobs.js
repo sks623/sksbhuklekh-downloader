@@ -1,8 +1,13 @@
 import { formatCard, jobButton } from './telegram_ui.js';
 
-// One coordinator for the shared Drive library.
+export function cloudRunEnabled(env) {
+  return env.BHULEKH_BACKEND === 'cloud-run';
+}
+
+// A separate namespace keeps the existing GitHub/Drive jobs available during rollout.
 function coordinator(env) {
-  return env.JOBS.get(env.JOBS.idFromName('shared-drive'));
+  const binding = cloudRunEnabled(env) ? env.CLOUD_JOBS : env.JOBS;
+  return binding.get(binding.idFromName(cloudRunEnabled(env) ? 'cloud-run' : 'shared-drive'));
 }
 
 export async function jobCommand(env, body) {

@@ -1,5 +1,6 @@
 import catalog from './catalog_index.js';
-import { jobCommand } from './jobs.js';
+import { cloudRunEnabled, jobCommand } from './jobs.js';
+export { CloudJobs } from './cloud_jobs.js';
 import { formatCard, jobButton } from './telegram_ui.js';
 export { Jobs } from './jobs.js';
 
@@ -344,10 +345,10 @@ async function saveState(env, chatId, state) {
   return true;
 }
 
-function activeControls(id, generation) {
+function activeControls(id, generation, env) {
   return { inline_keyboard: [[
     jobButton('stop', 'Stop', id),
-    jobButton('force', 'Force stop', id, generation),
+    ...(!cloudRunEnabled(env) ? [jobButton('force', 'Force stop', id, generation)] : []),
   ]] };
 }
 
@@ -421,8 +422,8 @@ async function handleCallback(env, query) {
       await renderCurrentView(env, chatId, null, menu, true);
     } else if (['resume', 'restart', 'retry', 'files'].includes(action) && messageId) {
       await tg(env, 'editMessageText', {
-        chat_id: chatId, message_id: messageId, text: '⏳ Bhulekh · Queued on GitHub',
-        reply_markup: activeControls(id, result.generation),
+        chat_id: chatId, message_id: messageId, text: cloudRunEnabled(env) ? '⏳ Bhulekh · Queued on Cloud Run' : '⏳ Bhulekh · Queued on GitHub',
+        reply_markup: activeControls(id, result.generation, env),
       });
     }
     return;
@@ -530,7 +531,7 @@ async function handleCallback(env, query) {
     const id = crypto.randomUUID().replaceAll('-', '');
     const statusMsg = await tg(env, 'sendMessage', {
       chat_id: chatId, text: `⏳ Bhulekh · Queued\n${selectionCount(state)} villages · ${state.workers} workers`,
-      reply_markup: activeControls(id, 1),
+      reply_markup: activeControls(id, 1, env),
     });
     const statusMsgId = statusMsg?.result?.message_id;
     if (!statusMsgId) return;
@@ -634,7 +635,21 @@ async function handleInlineQuery(env, inlineQuery) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === '/cloud-runner') {
+      if (request.method !== 'POST' || !cloudRunEnabled(env) || !env.BHULEKH_CLOUD_RUN_TOKEN ||
+          request.headers.get('Authorization') !== `Bearer ${env.BHULEKH_CLOUD_RUN_TOKEN}`) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+      const body = await request.json();
+      if (!['claim', 'poll', 'acquire', 'release', 'checkpoint', 'finish'].includes(body.action) ||
+          !/^[a-f0-9]{32}$/.test(body.id || '')) {
+        return new Response('Invalid operation', { status: 400 });
+      }
+      const result = await jobCommand(env, { ...body, runner: true });
+      return Response.json(result, { status: result.error ? 409 : 200 });
+    }
     if (url.pathname === '/runner') {
+      if (cloudRunEnabled(env)) return new Response('GitHub runner disabled', { status: 410 });
       if (request.method !== 'POST' || !env.BHULEKH_CONTROL_TOKEN ||
           request.headers.get('Authorization') !== `Bearer ${env.BHULEKH_CONTROL_TOKEN}`) {
         return new Response('Unauthorized', { status: 401 });
@@ -647,7 +662,7 @@ export default {
       return Response.json(result, { status: result.error ? 409 : 200 });
     }
     if (request.method === 'GET' && url.pathname === '/health') {
-      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length, download_controls: 2, public_downloads: publicAccess(env) }), {
+      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length, download_controls: 2, public_downloads: publicAccess(env), backend: cloudRunEnabled(env) ? 'cloud-run' : 'github' }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }

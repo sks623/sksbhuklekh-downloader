@@ -21,3 +21,12 @@ class_name = "Jobs"
 [[migrations]]
 tag = "jobs-v1"
 new_sqlite_classes = ["Jobs"]
+
+
+[[durable_objects.bindings]]
+name = "CLOUD_JOBS"
+class_name = "CloudJobs"
+
+[[migrations]]
+tag = "cloud-jobs-v1"
+new_sqlite_classes = ["CloudJobs"]

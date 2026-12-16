@@ -338,6 +338,8 @@ async def run_cloud_scrape(
     experimental_workers=False,
     install_browser=False,
     timings=None,
+    on_progress=None,
+    send_exports=True,
 ):
     timings = timings or PhaseTimings()
     data_root = Path(data_root or (ROOT_DIR / "portable_data")).resolve()
@@ -355,6 +357,8 @@ async def run_cloud_scrape(
     notifier.generation = getattr(control, "generation", None)
     notifier.controls = (("stop", "Stop"), ("force", "Force stop"))
     async def notify(text, final=False):
+        if on_progress:
+            await on_progress(text)
         if not (notifier.enabled and status_message_id):
             return
         await asyncio.to_thread(notifier.edit_message, status_message_id, text)
@@ -433,7 +437,7 @@ async def run_cloud_scrape(
                                 "villages_complete": len(cached_artifacts)}}
         return await deliver_exports(
             export_result, export_mode, snapshot, session_id, selected_villages, notifier, notify,
-            control, timings, started, cached=True, checkpoints=checkpoints,
+            control, timings, started, cached=True, checkpoints=checkpoints, send_exports=send_exports,
         )
 
     controller = controller_factory(data_root)
@@ -652,14 +656,14 @@ async def run_cloud_scrape(
     return await deliver_exports(
         export_result, export_mode, final_snapshot, session_id, selected_villages, notifier, notify,
         control, timings, started,
-        publish=publish if checkpoints else None, checkpoints=checkpoints,
+        publish=publish if checkpoints else None, checkpoints=checkpoints, send_exports=send_exports,
     )
 
 
 async def deliver_exports(export_result, export_mode, final_snapshot, session_id, selected_villages,
                           notifier, notify, control, timings, started, *,
-                          publish=None, checkpoints=None, cached=False):
-    to_send, oversized = select_telegram_artifacts(export_result, export_mode)
+                          publish=None, checkpoints=None, cached=False, send_exports=True):
+    to_send, oversized = select_telegram_artifacts(export_result, export_mode) if send_exports else ([], [])
     metrics = (final_snapshot or {}).get("metrics") or {}
     final_status = ((final_snapshot or {}).get("session") or {}).get("status", "unknown")
     caption = (
@@ -699,7 +703,7 @@ async def deliver_exports(export_result, export_mode, final_snapshot, session_id
         with timings.measure("Drive workbook and archive upload"):
             if publish:
                 await publish()
-            if checkpoints and archive:
+            if send_exports and checkpoints and archive:
                 await asyncio.to_thread(checkpoints.save_exports, archive_id, archive)
                 archived = True
 
@@ -712,6 +716,8 @@ async def deliver_exports(export_result, export_mode, final_snapshot, session_id
         sent, delivery_stopped = sent_result
     if isinstance(published, asyncio.CancelledError):
         raise published
+    if not send_exports and isinstance(published, BaseException):
+        raise RuntimeError("Could not publish the village workbook") from published
     backup_saved = archived
     failed_or_oversized = oversized + [path for path in to_send if path not in sent]
     if (failed_or_oversized and checkpoints and not archived and not delivery_stopped and
@@ -752,7 +758,7 @@ async def deliver_exports(export_result, export_mode, final_snapshot, session_id
             final_text += "\nSome files could not be sent. Tap Get files to retry."
     if delivery_stopped:
         final_text += "\nDelivery stopped."
-    if not sent and not to_send and not oversized:
+    if send_exports and not sent and not to_send and not oversized:
         final_text += "\nNo export was produced."
     await notify(final_text, final=True)
 

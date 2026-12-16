@@ -17,6 +17,6 @@ jobs:
           cache: "pip"
       - run: |
           pip install -r requirements.txt httpx
-          python -m pytest tests/test_portable.py tests/test_portable_processes.py tests/test_presentation.py tests/test_web_upload.py tests/test_cloud_telegram.py -q
+          python -m pytest tests/test_portable.py tests/test_portable_processes.py tests/test_presentation.py tests/test_web_upload.py tests/test_cloud_telegram.py tests/test_cloud_run_worker.py -q
       - name: Test Telegram job coordinator
-        run: node --test cloud/cloudflare/src/jobs.test.js
+        run: node --test cloud/cloudflare/src/*.test.js
