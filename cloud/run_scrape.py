@@ -285,7 +285,7 @@ def select_telegram_artifacts(export_result, export_mode, fallback_path=None):
 
 async def run_cloud_scrape(
     village_keys_raw,
-    workers=7,
+    workers=10,
     export_mode="per_village",
     data_root=None,
     chat_id="",
@@ -558,7 +558,7 @@ def main():
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(description="Run Bhulekh Portable scraper headlessly in the cloud.")
     parser.add_argument("--villages", required=True, help="Comma-separated village keys or TAHASIL:<d>/<t>")
-    parser.add_argument("--workers", type=int, default=7, help="Concurrent browser workers (1–15, or 20 in experimental mode)")
+    parser.add_argument("--workers", type=int, default=10, help="Concurrent browser workers (1–15, or 20 in experimental mode)")
     parser.add_argument("--export-mode", choices=["per_village", "combined"], default="per_village")
     parser.add_argument("--data-root", default=str(ROOT_DIR / "portable_data"))
     parser.add_argument("--chat-id", default=os.environ.get("TELEGRAM_CHAT_ID", ""))

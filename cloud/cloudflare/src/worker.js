@@ -3,6 +3,7 @@ import { jobCommand } from './jobs.js';
 import { formatCard, jobButton } from './telegram_ui.js';
 export { Jobs } from './jobs.js';
 
+const DEFAULT_WORKERS = 10;
 const VILLAGE_PAGE_SIZE = 10;
 const TAHASIL_PAGE_SIZE = 16;
 const SEARCH_PAGE_SIZE = 10;
@@ -14,7 +15,8 @@ export function defaultState() {
     district: null,
     tahasil: null,
     selected: [],
-    workers: 7,
+    workers: DEFAULT_WORKERS,
+    workersDefault: DEFAULT_WORKERS,
     exportMode: 'per_village',
     searchQuery: '',
     awaitingSearchFor: null,
@@ -277,7 +279,7 @@ function buildWorkersView(state) {
     [{ text: '⬅️ Back to Villages', callback_data: `t:${state.district}:${state.tahasil}:${state.page || 0}` }],
   ];
   return {
-    text: `⚙️ Browser workers\nCurrent: ${state.workers} · Default: 7 · Maximum: 15`,
+    text: `⚙️ Browser workers\nCurrent: ${state.workers} · Default: ${DEFAULT_WORKERS} · Maximum: 15`,
     reply_markup: { inline_keyboard: rows },
   };
 }
@@ -293,7 +295,12 @@ async function loadState(env, chatId) {
   let state = defaultState();
   if (raw) {
     try {
-      state = { ...state, ...JSON.parse(raw) };
+      const saved = JSON.parse(raw);
+      state = { ...state, ...saved, workersDefault: DEFAULT_WORKERS };
+      if (saved.workersDefault === undefined && saved.workers === 7) {
+        // The previous menu stored its default even if the user never changed it.
+        state.workers = DEFAULT_WORKERS;
+      }
     } catch {
       // Recover a corrupt menu state using the defaults.
     }

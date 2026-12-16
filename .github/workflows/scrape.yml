@@ -10,7 +10,7 @@ on:
         type: string
       workers:
         description: "Browser workers (1–15, or 20 with experimental mode)"
-        default: "7"
+        default: "10"
         type: string
       export_mode:
         description: "Export layout"
@@ -84,9 +84,9 @@ jobs:
       - name: Run headless scraper
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
-          GDRIVE_REMOTE_BASE: ${{ secrets.GDRIVE_REMOTE_BASE }}
-          GDRIVE_EXPORT_FOLDER_URL: ${{ vars.GDRIVE_EXPORT_FOLDER_URL }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_BOT_RCLONE_CONF }}
+          GDRIVE_REMOTE_BASE: ${{ vars.GDRIVE_BOT_REMOTE_BASE }}
+          GDRIVE_EXPORT_FOLDER_URL: ${{ vars.GDRIVE_BOT_EXPORT_FOLDER_URL }}
           BHULEKH_CONTROL_URL: ${{ vars.BHULEKH_CONTROL_URL }}
           BHULEKH_CONTROL_TOKEN: ${{ secrets.BHULEKH_CONTROL_TOKEN }}
           BHULEKH_VILLAGES: ${{ inputs.village_keys }}

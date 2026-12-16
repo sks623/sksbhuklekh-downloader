@@ -82,7 +82,7 @@ test('resume keeps the checkpoint, restart reuses villages, and new session clea
 
 test('Telegram clears stale village selections and shows actionable buttons in the chat', async t => {
   const { default: worker } = await import('./worker.js');
-  const kv = new Map([['chat:11', JSON.stringify({ selected: ['6/3/503'] })]]);
+  const kv = new Map([['chat:11', JSON.stringify({ selected: ['6/3/503'], workers: 7 })]]);
   const commands = new Map();
   const telegram = [];
   const dispatches = [];
@@ -126,6 +126,7 @@ test('Telegram clears stale village selections and shows actionable buttons in t
   await callback('go');
   const input = dispatches[0].inputs;
   assert.equal(input.village_keys, '6/3/502');
+  assert.equal(input.workers, '10');
   const card = telegram.find(event => event.method === 'sendMessage' && event.text.startsWith('<b>⏳ Bhulekh · Queued'));
   assert.deepEqual(card.reply_markup.inline_keyboard[0].map(button => button.text), ['Stop', 'Force stop']);
   assert.deepEqual(card.reply_markup.inline_keyboard[0].map(button => button.style), ['danger', 'danger']);
