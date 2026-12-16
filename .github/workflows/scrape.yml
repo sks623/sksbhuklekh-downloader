@@ -10,7 +10,7 @@ on:
       workers:
         description: "Concurrent headless Chromium workers (1-15)"
         required: false
-        default: "7"
+        default: "10"
         type: string
       export_mode:
         description: "Export layout (per_village or combined)"
@@ -41,6 +41,15 @@ jobs:
     timeout-minutes: 350
 
     steps:
+      - name: Require dedicated bot Drive credentials
+        env:
+          GDRIVE_BOT_RCLONE_CONF: ${{ secrets.GDRIVE_BOT_RCLONE_CONF }}
+        run: |
+          if [[ -z "$GDRIVE_BOT_RCLONE_CONF" ]]; then
+            echo "::error::Downloads are paused until GDRIVE_BOT_RCLONE_CONF is configured for the dedicated bot Drive."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -86,8 +95,8 @@ jobs:
       - name: Run headless Bhulekh scrape and push to Drive + Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_RCLONE_CONF }}
-          GDRIVE_REMOTE_BASE: ${{ secrets.GDRIVE_REMOTE_BASE }}
+          GDRIVE_RCLONE_CONF: ${{ secrets.GDRIVE_BOT_RCLONE_CONF }}
+          GDRIVE_REMOTE_BASE: ${{ vars.GDRIVE_BOT_REMOTE_BASE }}
         run: |
           python -m cloud.run_scrape \
             --villages "${{ inputs.village_keys }}" \
