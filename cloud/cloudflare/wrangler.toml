@@ -9,8 +9,8 @@ binding = "BOT_STATE"
 id = "5718d9033f4e4b83ac2a90699089cb3a"
 
 [vars]
-# Set comma-separated private operator chat IDs to enable download controls.
-TELEGRAM_ALLOWED_CHAT_IDS = ""
+# Set TELEGRAM_ALLOWED_CHAT_IDS via `npx wrangler secret put TELEGRAM_ALLOWED_CHAT_IDS`
+# so private chat IDs are not committed to the public repository.
 GITHUB_BRANCH = "main"
 WORKFLOW_FILE = "scrape.yml"
 
