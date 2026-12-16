@@ -24,7 +24,16 @@ export function defaultState() {
   };
 }
 
+function publicAccess(env) {
+  return env.TELEGRAM_PUBLIC_ACCESS === 'true';
+}
+
+function canDownload(owner, env) {
+  return publicAccess(env) || (Boolean(env.TELEGRAM_ALLOWED_CHAT_IDS?.trim()) && isAuthorized(owner, env));
+}
+
 export function isAuthorized(chatId, env) {
+  if (publicAccess(env)) return true;
   const raw = (env?.TELEGRAM_ALLOWED_CHAT_IDS || '').trim();
   if (!raw) return true;
   const allowed = new Set(raw.split(',').map(s => s.trim()).filter(Boolean));
@@ -377,6 +386,12 @@ async function handleCallback(env, query) {
   const chatId = query.message?.chat?.id || query.from.id;
   const messageId = query.message?.message_id;
 
+  if (publicAccess(env) && query.message?.chat?.type !== 'private') {
+    await tg(env, 'answerCallbackQuery', {
+      callback_query_id: query.id, text: 'Open a private chat with the bot to download.', show_alert: true,
+    });
+    return;
+  }
   if (!isAuthorized(chatId, env)) {
     await tg(env, 'answerCallbackQuery', {
       callback_query_id: query.id,
@@ -391,7 +406,7 @@ async function handleCallback(env, query) {
   if (jobAction) {
     const [, action, id, generation] = jobAction;
     const owner = String(query.from.id);
-    if (!(env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim() || !isAuthorized(owner, env)) {
+    if (!canDownload(owner, env)) {
       await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Operator access required.' });
       return;
     }
@@ -507,7 +522,7 @@ async function handleCallback(env, query) {
       return;
     }
     const owner = String(query.from.id);
-    if (!(env.TELEGRAM_ALLOWED_CHAT_IDS || '').trim() || !isAuthorized(owner, env)) {
+    if (!canDownload(owner, env)) {
       await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Operator access required.' });
       return;
     }
@@ -539,6 +554,7 @@ async function handleCallback(env, query) {
 async function handleMessage(env, msg) {
   const chatId = msg.chat?.id;
   if (!chatId) return;
+  if (publicAccess(env) && msg.chat.type !== 'private') return;
   if (!isAuthorized(chatId, env)) {
     await tg(env, 'sendMessage', { chat_id: chatId, text: 'Access denied for this chat.' });
     return;
@@ -631,12 +647,15 @@ export default {
       return Response.json(result, { status: result.error ? 409 : 200 });
     }
     if (request.method === 'GET' && url.pathname === '/health') {
-      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length, download_controls: 2 }), {
+      return new Response(JSON.stringify({ ok: true, districts: catalog.districts.length, download_controls: 2, public_downloads: publicAccess(env) }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
     if (request.method !== 'POST') {
       return new Response('Method Not Allowed', { status: 405 });
+    }
+    if (publicAccess(env) && !env.TELEGRAM_WEBHOOK_SECRET) {
+      return new Response('Webhook authentication is required for public downloads', { status: 503 });
     }
     if (env.TELEGRAM_WEBHOOK_SECRET) {
       const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');

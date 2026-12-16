@@ -6,10 +6,22 @@ Telegram is the interface. A Cloudflare Worker receives commands, a Durable Obje
 
 1. Create a dedicated private Drive folder. Create a personal OAuth client for rclone, select `drive.file` where suitable and configure `root_folder_id` for the dedicated folder. Confirm that the app can access the folder. If migrating older records, copy the existing `portable_data` files into the configured remote base before the first run. Records require their JSONL files with identity and timestamp metadata.
 2. In GitHub Actions secrets set `GDRIVE_BOT_RCLONE_CONF` to the rclone remote config authorized by the dedicated bot account and `TELEGRAM_BOT_TOKEN` to the BotFather token. Optionally set the Actions variable `GDRIVE_BOT_REMOTE_BASE` to override `gdrive:portable_data`. The updated workflow reads its Drive authorization from `GDRIVE_BOT_RCLONE_CONF`. Remove the old `GDRIVE_RCLONE_CONF` Actions secret if present. The runner tests both read and write access before scraping and uses the existing three-calendar-month expiry logic in IST. Keep the Drive folder private.
-3. In `cloud/cloudflare`, update the existing KV binding if necessary. The `jobs-v1` Wrangler migration creates the SQLite-backed `JOBS` Durable Object. Set `TELEGRAM_ALLOWED_CHAT_IDS` in Wrangler configuration to a comma-separated list of private operator chat IDs. Configure `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PAT` (this repository, Actions read/write), `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_WEBHOOK_SECRET` using Worker secrets.
+3. In `cloud/cloudflare`, update the existing KV binding if necessary. The `jobs-v1` Wrangler migration creates the SQLite-backed `JOBS` Durable Object. For a restricted bot, set the Worker secret `TELEGRAM_ALLOWED_CHAT_IDS` to a comma-separated list of private operator chat IDs. Configure `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_PAT` (this repository, Actions read/write), `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_WEBHOOK_SECRET` using Worker secrets.
 4. Set `BHULEKH_CONTROL_TOKEN` to the same random secret in both Worker and GitHub Actions secret settings. Set the GitHub Actions variable `BHULEKH_CONTROL_URL` to the Worker base HTTPS URL. Set `GDRIVE_BOT_EXPORT_FOLDER_URL` as an optional Actions variable for the private Drive folder URL. Its Google sharing permissions still apply.
 5. Deploy the Worker and its migration with `npx wrangler deploy` from `cloud/cloudflare`. Register the Telegram webhook at the Worker's `/webhook` path with the Webhook secret. Enable bot inline mode through BotFather if using inline search.
 6. With a small village selection, wait for successful export, repeat the selection, and check the second card reports **Already up to date**. Tap **Get files** to retrieve the cached export. Test **Stop**, **Resume**, and **Force stop** before launching a large selection.
+
+## Enable public Telegram downloads
+
+From `cloud/cloudflare`, deploy to the existing Worker with the public flag and the branch that runs the cloud scraper:
+
+```sh
+npx wrangler deploy --keep-vars \
+  --var GITHUB_BRANCH:codex/telegram-download-controls \
+  --var TELEGRAM_PUBLIC_ACCESS:true
+```
+
+Keep `TELEGRAM_WEBHOOK_SECRET` configured on both the Worker and the Telegram webhook. Public mode overrides the operator allowlist. Anyone can use the bot in a private chat, and only the requesting user can control their job. The Drive folder remains private. The shared worker runs one job at a time and preserves the next user's village selection if it is busy. To restore restricted mode, set `TELEGRAM_PUBLIC_ACCESS` to `false`.
 
 ## Downloads and recovery
 

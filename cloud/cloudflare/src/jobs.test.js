@@ -114,11 +114,11 @@ test('Telegram clears stale village selections and shows actionable buttons in t
     }
     throw new Error(`Unexpected URL: ${url}`);
   });
-  const callback = async data => {
+  const callback = async (data, userId = 11, chat = { id: userId, type: 'private' }) => {
     const res = await worker.fetch(new Request('https://worker.local/webhook', {
       method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'webhook' },
-      body: JSON.stringify({ callback_query: { id: 'callback', from: { id: 11 },
-        message: { chat: { id: 11 }, message_id: 100 }, data } }),
+      body: JSON.stringify({ callback_query: { id: 'callback', from: { id: userId },
+        message: { chat, message_id: 100 }, data } }),
     }), env);
     assert.equal(res.status, 200);
   };
@@ -144,4 +144,28 @@ test('Telegram clears stale village selections and shows actionable buttons in t
   assert.equal(response.status, 200);
   assert.match(telegram.at(-1).text, /Select a District/);
   assert.equal(dispatches.length, 1);
+
+  await callback('v:6/3/504', 22);
+  assert.match(telegram.at(-1).text, /restricted/);
+
+  env.TELEGRAM_PUBLIC_ACCESS = 'true';
+  await callback('v:6/3/504', 22);
+  assert.match(telegram.at(-1).text, /Selected: 1 village/);
+  await callback(card.reply_markup.inline_keyboard[0][0].callback_data, 22);
+  assert.match(telegram.at(-1).text, /belongs to another operator/);
+  await callback('go', 22);
+  assert.match(telegram.at(-2).text, /already queued or running/);
+  assert.equal(dispatches.length, 1);
+
+  const runner = { runner: true, id: input.job_id, generation: 1, run_id: '44', run_attempt: '1' };
+  await jobs.update(storage, { ...runner, action: 'claim' });
+  await jobs.update(storage, { ...runner, action: 'finish', status: 'stopped' });
+  await callback('go', 22, { id: -50, type: 'supergroup' });
+  assert.match(telegram.at(-1).text, /private chat/);
+  await callback('go', 22);
+  assert.equal(dispatches[1].inputs.village_keys, '6/3/504');
+  assert.equal(dispatches[1].inputs.chat_id, '22');
+
+  const unsigned = await worker.fetch(new Request('https://worker.local/webhook', { method: 'POST' }), env);
+  assert.equal(unsigned.status, 401);
 });
