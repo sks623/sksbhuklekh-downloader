@@ -545,7 +545,7 @@ async function handleMessage(env, msg) {
   }
 
   const text = (msg.text || '').trim();
-  if (text === '/start' || text === '/districts') {
+  if (text.toUpperCase() === 'SKS' || text === '/start' || text === '/districts') {
     const state = await loadState(env, chatId);
     state.district = null;
     state.tahasil = null;

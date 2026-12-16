@@ -134,4 +134,14 @@ test('Telegram clears stale village selections and shows actionable buttons in t
   assert.match(telegram.at(-1).text, /Selected: 0 village/);
   await callback(card.reply_markup.inline_keyboard[0][0].callback_data);
   assert.equal(commands.get(`job:${input.job_id}`).stop, true);
+
+  // The shortcut should open the picker even when a village search is active.
+  await callback('srch:6/3');
+  const response = await worker.fetch(new Request('https://worker.local/webhook', {
+    method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'webhook' },
+    body: JSON.stringify({ message: { chat: { id: 11 }, text: ' sKs ' } }),
+  }), env);
+  assert.equal(response.status, 200);
+  assert.match(telegram.at(-1).text, /Select a District/);
+  assert.equal(dispatches.length, 1);
 });
