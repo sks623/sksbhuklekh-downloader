@@ -12,5 +12,6 @@
 !cloud/checkpoints.py
 !cloud/drive_sync.py
 !cloud/job_control.py
+!cloud/village_exports.py
 **/__pycache__/
 **/*.pyc

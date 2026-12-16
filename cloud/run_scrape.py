@@ -8,6 +8,8 @@ import multiprocessing
 import os
 import time
 import tempfile
+import sys
+from contextlib import contextmanager
 import uuid
 from html import escape
 from pathlib import Path
@@ -15,14 +17,15 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from src.catalog import Catalog
-from src.dispatcher import Dispatcher
 from src.config.settings import ROOT_DIR
 from src.portable_controller import PortableConfig, PortableController
 from src.portable_processes import ProcessClient
-from src.presentation_exports import presentation_child
+from src.presentation_exports import bundle_exports, presentation_child
+from src.portable_store import village_key
 from cloud.drive_sync import drive_configured
 from cloud.checkpoints import DriveCheckpoints
 from cloud.job_control import JobControl, control_failure
+from cloud.village_exports import VillageExports
 
 TELEGRAM_MAX_BYTES = 49 * 1024 * 1024
 TERMINAL_STATUSES = {"completed", "completed_with_unresolved", "paused", "stopped"}
@@ -235,12 +238,12 @@ def recovery_controls(can_resume):
     return buttons + (("restart", "Start again"), ("new", "New session"))
 
 
-def villages_complete(session):
+def completed_villages(session):
     session = session or {}
-    incomplete = {key.rsplit("/", 1)[0] for key, task in session.get("tasks", {}).items()
+    incomplete = {village_key(task["village"]) for task in session.get("tasks", {}).values()
                   if task["status"] not in ("done", "reused")}
-    return sum(v["status"] == "discovered" and key not in incomplete
-               for key, v in session.get("villages", {}).items())
+    return {key for key, village in session.get("villages", {}).items()
+            if village["status"] == "discovered" and key not in incomplete}
 
 
 def select_telegram_artifacts(export_result, export_mode, fallback_path=None):
@@ -284,6 +287,37 @@ def select_telegram_artifacts(export_result, export_mode, fallback_path=None):
     return to_send, oversized
 
 
+class PhaseTimings:
+    def __init__(self):
+        self.elapsed = {}
+
+    @contextmanager
+    def measure(self, phase):
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.elapsed[phase] = self.elapsed.get(phase, 0) + time.monotonic() - started
+
+    def report(self):
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with Path(summary).open("a", encoding="utf-8") as handle:
+                handle.write("### Bhulekh timings\n\n| Phase | Seconds |\n| --- | ---: |\n")
+                for phase, seconds in self.elapsed.items():
+                    handle.write(f"| {phase} | {seconds:.1f} |\n")
+
+
+def archived_export_state(session, latest):
+    tasks = session["tasks"].copy()
+    for key, record in latest.items():
+        if (key not in tasks and record.get("identity_verified")
+                and village_key(record["village"]) in session["villages"]):
+            tasks[key] = {"key": key, "khata": record["khata"], "status": "reused",
+                          "village": record["village"]}
+    return {**session, "tasks": tasks}
+
+
 async def run_cloud_scrape(
     village_keys_raw,
     workers=10,
@@ -302,7 +336,10 @@ async def run_cloud_scrape(
     checkpoint_seconds=1800,
     cutoff_at=None,
     experimental_workers=False,
+    install_browser=False,
+    timings=None,
 ):
+    timings = timings or PhaseTimings()
     data_root = Path(data_root or (ROOT_DIR / "portable_data")).resolve()
     catalog = Catalog()
     expanded_keys = expand_village_keys(village_keys_raw, catalog=catalog)
@@ -345,6 +382,12 @@ async def run_cloud_scrape(
         await notify(text, final=True)
 
     checkpoints = None
+    library = None
+    cached_artifacts = None
+    files_request = export_only
+    if files_request:
+        # Get files works on the requested villages and can start an incremental check.
+        resume_session = None
     if sync_drive:
         if not drive_configured():
             await storage_failed("Download could not start. Google Drive credentials are missing.")
@@ -352,21 +395,90 @@ async def run_cloud_scrape(
         checkpoints = DriveCheckpoints(data_root, expanded_keys, os.environ.get("GDRIVE_RCLONE_CONF"),
                                        os.environ.get("GDRIVE_REMOTE_BASE"))
         await notify(f"Restoring data for {len(selected_villages):,} villages from Google Drive…")
+        library = VillageExports(checkpoints)
         try:
-            await asyncio.to_thread(checkpoints.verify_access)
-            await asyncio.to_thread(checkpoints.restore, resume_session)
+            with timings.measure("Drive inventory and restore"):
+                await asyncio.to_thread(library.load)
+                if (not resume_session and not retry_unresolved and export_mode == "per_village"
+                        and all(library.fresh(key) for key in expanded_keys)):
+                    cache_folder = data_root / "cached-downloads"
+                    try:
+                        cached_artifacts = [await asyncio.to_thread(library.fetch, key, cache_folder)
+                                            for key in expanded_keys]
+                    except (OSError, RuntimeError, ValueError):
+                        cached_artifacts = None
+                if cached_artifacts is None:
+                    await asyncio.to_thread(checkpoints.verify_access)
+                    await asyncio.to_thread(checkpoints.restore, resume_session)
         except (OSError, RuntimeError, ValueError):
             await storage_failed("Download could not start. Google Drive restore or write verification failed.")
             raise
     elif control or resume_session:
         raise RuntimeError("Telegram jobs and resume require durable storage")
 
-    controller = controller_factory(data_root)
     started = time.monotonic()
+    if cached_artifacts is not None:
+        await notify("Sending saved village files from Drive…")
+        export_result = {"files": cached_artifacts}
+        if len(cached_artifacts) > 1:
+            with timings.measure("ZIP generation"):
+                export_result["bundle"] = await asyncio.to_thread(
+                    bundle_exports, data_root / "cached-downloads", cached_artifacts,
+                )
+        session_id = cached_artifacts[0]["session_id"]
+        if control:
+            await control.call("checkpoint", status="completed", session_id=session_id)
+        snapshot = {"session": {"status": "completed", "stage": "saved files"},
+                    "metrics": {"reused": sum(item["khatas"] for item in cached_artifacts),
+                                "villages_complete": len(cached_artifacts)}}
+        return await deliver_exports(
+            export_result, export_mode, snapshot, session_id, selected_villages, notifier, notify,
+            control, timings, started, cached=True, checkpoints=checkpoints,
+        )
+
+    controller = controller_factory(data_root)
+    controller.render_default_export = False
+    if library and not resume_session:
+        controller.cached_discovery = await asyncio.to_thread(library.cached_discovery)
+    if install_browser:
+        browser_lock = asyncio.Lock()
+        browser_ready = False
+        browser_error = None
+
+        async def prepare_browser():
+            nonlocal browser_ready, browser_error
+            async with browser_lock:
+                if browser_ready:
+                    return
+                if browser_error:
+                    raise RuntimeError(browser_error)
+                await notify("Setting up Chromium for new or expired records…")
+                try:
+                    with timings.measure("Chromium setup"):
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, "-m", "playwright", "install", "--with-deps", "chromium",
+                        )
+                        try:
+                            if await asyncio.wait_for(process.wait(), 300):
+                                raise RuntimeError("Chromium setup failed")
+                        finally:
+                            if process.returncode is None:
+                                process.kill()
+                                await process.wait()
+                except (OSError, RuntimeError) as exc:
+                    browser_error = "Chromium setup failed. See the GitHub Actions log."
+                    raise RuntimeError(browser_error) from exc
+                browser_ready = True
+
+        controller.prepare_browser = prepare_browser
+
     last_notify = 0.0
     session_id = None
     final_snapshot = None
     export_result = None
+    village_artifacts = []
+    discovery_started = time.monotonic()
+    discovery_reported = False
 
     try:
         await controller.open()
@@ -376,18 +488,15 @@ async def run_cloud_scrape(
         checkpoint_pause = False
         if control and (await control.call("poll"))["stop"]:
             await control.call("finish", status="stopped")
-            notifier.controls = (("files", "Get files"), ("new", "New session")) if export_only else recovery_controls(resume_session)
+            notifier.controls = (("files", "Get files"), ("new", "New session")) if files_request else recovery_controls(resume_session)
             await notify("Stopped before scraping started.")
             return {"status": "stopped"}
-        if export_only:
-            session_id = resume_session
-            final_snapshot = {"session": {"status": "completed", "stage": "export"}}
-        else:
-            config = PortableConfig(workers=workers, experimental_workers=int(experimental_workers))
-            session_id = (await controller.resume(resume_session, retry_unresolved=retry_unresolved)
-                          if resume_session else await controller.start(selected_villages, config))
+        config = PortableConfig(workers=workers, experimental_workers=int(experimental_workers))
+        session_id = (await controller.resume(resume_session, retry_unresolved=retry_unresolved)
+                      if resume_session else await controller.start(selected_villages, config))
+        await notify("Checking the village lists for new khatas…")
 
-        while not export_only:
+        while True:
             snap = controller.progress()
             final_snapshot = snap
             session_info = snap.get("session") or {}
@@ -416,15 +525,31 @@ async def run_cloud_scrape(
                 elif now_t >= next_checkpoint:
                     checkpoint_pause = True
                     controller.request_stop(paused=True, reason="Saving periodic checkpoint")
+            metrics = snap.get("metrics", {})
+            if not discovery_reported and metrics.get("assigned") and not metrics.get("provisional"):
+                discovery_reported = True
+                timings.elapsed["Time until discovery finished"] = now_t - discovery_started
+                tasks = (getattr(controller, "session", None) or {}).get("tasks", {})
+                targets = [str(task["khata"]).strip()[:24]
+                           for task in tasks.values() if task["status"] != "reused"]
+                text = format_progress_text(snap, len(selected_villages), now_t - started, export_mode)
+                text += f"\nAlready saved: {metrics.get('reused', 0):,}. Queued for this run: {len(targets):,}."
+                if targets:
+                    text += "\nKhatas: " + ", ".join(targets[:10])
+                    if len(targets) > 10:
+                        text += f" and {len(targets) - 10:,} more"
+                await notify(text)
+                last_notify = now_t
             if now_t - last_notify >= 10:
-                snap["metrics"]["villages_complete"] = villages_complete(getattr(controller, "session", None))
+                snap["metrics"]["villages_complete"] = len(completed_villages(getattr(controller, "session", None)))
                 await notify(format_progress_text(snap, len(selected_villages), now_t - started, export_mode))
                 last_notify = now_t
             if status in TERMINAL_STATUSES and not settling:
-                snap["metrics"]["villages_complete"] = villages_complete(getattr(controller, "session", None))
+                snap["metrics"]["villages_complete"] = len(completed_villages(getattr(controller, "session", None)))
                 if checkpoints:
                     await notify("Saving records and session to Google Drive…")
-                    await asyncio.to_thread(checkpoints.save, session_id)
+                    with timings.measure("Drive checkpoint upload"):
+                        await asyncio.to_thread(checkpoints.save, session_id)
                     if control:
                         stopped = (await control.call("checkpoint", session_id=session_id, status=status))["stop"]
                         if stopped and status == "paused":
@@ -439,13 +564,14 @@ async def run_cloud_scrape(
             await asyncio.sleep(0.5)
 
         session_state = await controller.writer.call("load", session_id, timeout=30)
-        if export_only:
-            if session_state["status"] not in ("completed", "completed_with_unresolved"):
-                raise RuntimeError("The saved session is still incomplete")
-            final_snapshot["session"]["status"] = session_state["status"]
-            final_snapshot["metrics"] = Dispatcher(session_state).metrics()
-            final_snapshot["metrics"]["villages_complete"] = villages_complete(session_state)
         final_status = final_snapshot["session"]["status"]
+        workers_stats = session_state.get("worker_timings", {}).values()
+        timings.elapsed["Browser fetches (sum across workers)"] = sum(
+            lane.get("fetch_seconds", 0) for lane in workers_stats
+        )
+        timings.elapsed["Local record saves (sum across workers)"] = sum(
+            lane.get("save_seconds", 0) for lane in workers_stats
+        )
         if rollover or final_status in ("stopped", "paused"):
             if control:
                 action = "continue" if rollover else "finish"
@@ -473,39 +599,67 @@ async def run_cloud_scrape(
                 await notify(text, final=True)
             return {"session_id": session_id, "status": "continuing" if rollover else final_status}
 
-        if checkpoints and not export_only and final_status == "completed" and not final_snapshot["metrics"]["saved"]:
-            if control:
-                await control.call("finish", status="completed")
-            notifier.controls = (("files", "Get files"), ("new", "New session"))
-            text = "Already up to date. All discovered khatas were reused."
-            await notify(text + (" Tap Get files for your export." if control else ""), final=True)
-            return {"session_id": session_id, "status": "completed", "metrics": final_snapshot["metrics"]}
+        timings.elapsed["Discovery and scraping (including setup and checkpoints)"] = (
+            time.monotonic() - discovery_started
+        )
+        session_for_export = archived_export_state(session_state, controller.latest)
+        keys = {t["key"] for t in session_for_export["tasks"].values() if t["status"] in ("done", "reused")}
+        records = {key: controller.latest[key] for key in keys if key in controller.latest}
+        cached_files = {}
+        if library:
+            with timings.measure("Drive workbook downloads"):
+                for key in sorted(completed_villages(session_state)):
+                    if library.unchanged(key):
+                        try:
+                            cached_files[key] = await asyncio.to_thread(library.fetch, key, data_root / "cached-downloads")
+                        except (OSError, RuntimeError, ValueError):
+                            pass  # Rebuild from the committed records.
 
-        await notify("Preparing Excel and ZIP files…")
-        keys = {t["key"] for t in session_state["tasks"].values() if t["status"] in ("done", "reused")}
-        records = {k: copy.deepcopy(controller.latest[k]) for k in keys if k in controller.latest}
-
-        if export_runner is not None:
-            export_result = await export_runner(data_root, session_state, records, export_mode)
-        else:
+        async def render(mode):
+            if export_runner is not None:
+                return await export_runner(data_root, session_for_export, records, mode)
             child = ProcessClient(presentation_child, str(data_root))
             try:
-                export_result = await child.call(
-                    "prepare",
-                    {"session": session_state, "latest": records, "mode": export_mode},
+                return await child.call(
+                    "prepare", {"session": session_for_export, "latest": records, "mode": mode,
+                                "cached_files": cached_files, "bundle_single": False, "bundle": False},
                     timeout=300,
                 )
             finally:
                 child.kill()
+
+        await notify("Preparing Excel files…")
+        with timings.measure("Excel generation and reuse"):
+            export_result = await render(export_mode)
+            if export_mode == "per_village":
+                village_artifacts = export_result["files"]
+            elif library and export_runner is None:
+                village_artifacts = (await render("per_village"))["files"]
+        if export_mode == "per_village" and len(export_result["files"]) > 1 and not export_result.get("bundle"):
+            await notify("Preparing the ZIP…")
+            with timings.measure("ZIP generation"):
+                export_result["bundle"] = await asyncio.to_thread(
+                    bundle_exports, data_root / "exports" / session_id / "downloads" / "per_village",
+                    export_result["files"],
+                )
     finally:
         await controller.close()
 
-    if checkpoints:
-        await asyncio.to_thread(checkpoints.save_exports, session_id)
+    async def publish():
+        if library and export_runner is None:
+            await asyncio.to_thread(library.publish, village_artifacts, session_state, records)
 
-    fallback_xlsx = data_root / "exports" / session_id / "SORTED_ROR.xlsx" if session_id else None
-    to_send, oversized = select_telegram_artifacts(export_result or {}, export_mode, fallback_path=fallback_xlsx)
+    return await deliver_exports(
+        export_result, export_mode, final_snapshot, session_id, selected_villages, notifier, notify,
+        control, timings, started,
+        publish=publish if checkpoints else None, checkpoints=checkpoints,
+    )
 
+
+async def deliver_exports(export_result, export_mode, final_snapshot, session_id, selected_villages,
+                          notifier, notify, control, timings, started, *,
+                          publish=None, checkpoints=None, cached=False):
+    to_send, oversized = select_telegram_artifacts(export_result, export_mode)
     metrics = (final_snapshot or {}).get("metrics") or {}
     final_status = ((final_snapshot or {}).get("session") or {}).get("status", "unknown")
     caption = (
@@ -515,18 +669,60 @@ async def run_cloud_scrape(
         f"Session: {session_id[:8] if session_id else 'n/a'} | Time: {int(time.monotonic() - started)}s"
     )
 
-    sent = []
-    delivery_stopped = False
-    if notifier.enabled:
-        for artifact_path in to_send:
-            if control and (await control.call("poll"))["stop"]:
-                delivery_stopped = True
-                break
-            if await asyncio.to_thread(notifier.send_document, artifact_path,
-                                       caption if not sent else artifact_path.name):
-                sent.append(artifact_path)
-            if time.monotonic() < notifier.retry_at:
-                break
+    archive_id = uuid.uuid4().hex if cached else session_id
+
+    async def send():
+        sent = []
+        stopped = False
+        with timings.measure("Telegram upload"):
+            if notifier.enabled:
+                for artifact_path in to_send:
+                    if control and (await control.call("poll"))["stop"]:
+                        stopped = True
+                        break
+                    if await asyncio.to_thread(notifier.send_document, artifact_path,
+                                               caption if not sent else artifact_path.name):
+                        sent.append(artifact_path)
+                    if time.monotonic() < notifier.retry_at:
+                        break
+        return sent, stopped
+
+    bundle = export_result.get("bundle")
+    archive = [Path(bundle["path"])] if bundle else (
+        [Path(artifact["path"]) for artifact in export_result["files"] if Path(artifact["path"]).is_file()]
+        if export_mode == "combined" else []
+    )
+    archived = False
+
+    async def upload():
+        nonlocal archived
+        with timings.measure("Drive workbook and archive upload"):
+            if publish:
+                await publish()
+            if checkpoints and archive:
+                await asyncio.to_thread(checkpoints.save_exports, archive_id, archive)
+                archived = True
+
+    sent_result, published = await asyncio.gather(send(), upload(), return_exceptions=True)
+    if isinstance(sent_result, BaseException):
+        if isinstance(sent_result, asyncio.CancelledError):
+            raise sent_result
+        sent, delivery_stopped = [], False
+    else:
+        sent, delivery_stopped = sent_result
+    if isinstance(published, asyncio.CancelledError):
+        raise published
+    backup_saved = archived
+    failed_or_oversized = oversized + [path for path in to_send if path not in sent]
+    if (failed_or_oversized and checkpoints and not archived and not delivery_stopped and
+            (not cached or archive)):
+        try:
+            with timings.measure("Drive fallback export upload"):
+                await asyncio.to_thread(checkpoints.save_exports, archive_id, failed_or_oversized)
+            backup_saved = True
+        except (OSError, RuntimeError, ValueError):
+            pass
+
     if control:
         await control.call("finish", status=final_status)
     notifier.controls = (("files", "Get files"), ("new", "New session"))
@@ -536,14 +732,24 @@ async def run_cloud_scrape(
                                       time.monotonic() - started, export_mode)
     if sent:
         final_text += f"\nFiles delivered: {len(sent)}."
+    if isinstance(published, BaseException):
+        final_text += "\nDrive export upload failed. The saved records can be used to regenerate it."
+    if cached:
+        final_text = (
+            f"✅ Bhulekh · Current files\n{len(selected_villages):,} villages · "
+            f"{metrics.get('reused', 0):,} saved khatas"
+            + (f"\nFiles delivered: {len(sent)}." if sent else "")
+        )
     if oversized or len(sent) < len(to_send):
-        if checkpoints:
+        if backup_saved:
             folder = os.environ.get("GDRIVE_EXPORT_FOLDER_URL", "")
-            final_text += f"\nSome files could not be sent. Private Drive folder: generated-exports/{session_id}"
+            final_text += f"\nSome files could not be sent. Private Drive folder: generated-exports/{archive_id}"
             if folder:
                 final_text += f"\n{folder}"
+        elif cached:
+            final_text += "\nSome files could not be sent. They are available in the private village-workbooks folder."
         else:
-            final_text += "\nSome files could not be sent."
+            final_text += "\nSome files could not be sent. Tap Get files to retry."
     if delivery_stopped:
         final_text += "\nDelivery stopped."
     if not sent and not to_send and not oversized:
@@ -614,11 +820,19 @@ def main():
     parser.add_argument("--cutoff-at", type=float)
     parser.add_argument("--experimental-workers", action="store_true")
     parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument("--prune-exports", action="store_true")
+    parser.add_argument("--install-browser", action="store_true")
     args = parser.parse_args()
     if args.diagnose:
         raise SystemExit(diagnose_configuration(args.villages))
-    if (args.export_only or args.retry_unresolved) and not args.resume_session:
-        parser.error("--export-only and --retry-unresolved require --resume-session")
+    if args.prune_exports:
+        config = os.environ.get("GDRIVE_RCLONE_CONF", "").strip()
+        if not config:
+            parser.error("Drive credentials are required for export cleanup")
+        DriveCheckpoints(args.data_root, (), config, os.environ.get("GDRIVE_REMOTE_BASE")).prune_exports()
+        return
+    if args.retry_unresolved and not args.resume_session:
+        parser.error("--retry-unresolved requires --resume-session")
     if args.resume_session:
         from cloud.drive_sync import validate_session_id
         validate_session_id(args.resume_session)
@@ -633,24 +847,35 @@ def main():
             notifier.edit_message(args.status_message_id, f"Download could not start. {exc}")
         raise SystemExit(f"::error title=Cloudflare configuration::{exc}") from None
 
-    result = asyncio.run(
-        run_cloud_scrape(
-            village_keys_raw=args.villages,
-            workers=args.workers,
-            export_mode=args.export_mode,
-            data_root=args.data_root,
-            chat_id=args.chat_id,
-            status_message_id=args.status_message_id or None,
-            bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
-            sync_drive=not args.no_drive_sync,
-            resume_session=args.resume_session or None,
-            retry_unresolved=args.retry_unresolved,
-            export_only=args.export_only,
-            control=control,
-            cutoff_at=args.cutoff_at,
-            experimental_workers=args.experimental_workers,
+    timings = PhaseTimings()
+    if os.environ.get("BHULEKH_RUNNER_STARTED_AT"):
+        timings.elapsed["GitHub runner setup"] = max(
+            0, time.time() - float(os.environ["BHULEKH_RUNNER_STARTED_AT"])
         )
-    )
+    if os.environ.get("BHULEKH_QUEUE_SECONDS"):
+        timings.elapsed["GitHub runner wait"] = float(os.environ["BHULEKH_QUEUE_SECONDS"])
+    try:
+        result = asyncio.run(
+            run_cloud_scrape(
+                village_keys_raw=args.villages,
+                workers=args.workers,
+                export_mode=args.export_mode,
+                data_root=args.data_root,
+                chat_id=args.chat_id,
+                status_message_id=args.status_message_id or None,
+                bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+                sync_drive=not args.no_drive_sync,
+                resume_session=args.resume_session or None,
+                retry_unresolved=args.retry_unresolved,
+                export_only=args.export_only,
+                control=control,
+                cutoff_at=args.cutoff_at,
+                experimental_workers=args.experimental_workers,
+                install_browser=args.install_browser, timings=timings,
+            )
+        )
+    finally:
+        timings.report()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if result["status"] not in ("completed", "completed_with_unresolved", "continuing", "paused", "stopped"):
         raise SystemExit(2)

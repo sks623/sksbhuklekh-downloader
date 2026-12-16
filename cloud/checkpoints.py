@@ -7,7 +7,7 @@ import tempfile
 import uuid
 from pathlib import Path, PurePosixPath
 
-from .drive_sync import DEFAULT_REMOTE_BASE, pull_for_villages, rclone_config_file
+from .drive_sync import DEFAULT_REMOTE_BASE, pull_for_villages, rclone_config_file, validate_session_id
 
 
 def digest(path):
@@ -22,6 +22,7 @@ class DriveCheckpoints:
         self.config = config
         self.remote = (remote or DEFAULT_REMOTE_BASE).rstrip("/")
         self.index = {}
+        self.index_loaded = False
         self.index_path = f"{self.remote}/checkpoint-index-v1.json"
 
     def _run(self, *args, missing=False):
@@ -66,11 +67,18 @@ class DriveCheckpoints:
             if self._run("cat", remote_probe) != payload:
                 raise RuntimeError("Drive write verification failed")
 
+    def load_index(self):
+        if not self.index_loaded:
+            raw = self._run("cat", self.index_path, missing=True)
+            self.index = json.loads(raw) if raw is not None else {}
+            self.index_loaded = True
+
     def restore(self, session_id=None):
-        # Import legacy files as needed, including for villages first used after migration.
-        pull_for_villages(self.root, self.villages, self.remote, self.config)
-        raw = self._run("cat", self.index_path, missing=True)
-        self.index = json.loads(raw) if raw is not None else {}
+        self.load_index()
+        legacy = [village for village in self.villages
+                  if f"records/{village}/ror.jsonl" not in self.index]
+        if legacy:
+            pull_for_villages(self.root, legacy, self.remote, self.config, exact=True)
         selected = {name: checksum for name, checksum in self.index.items()
                     if self._selected(name, session_id)}
         if session_id and f"sessions/{session_id}/state.json" not in selected:
@@ -131,9 +139,11 @@ class DriveCheckpoints:
                 raise RuntimeError("Drive checkpoint index verification failed")
         self.index = next_index
 
-    def save_exports(self, session_id):
-        source = self.root / "exports" / session_id
-        if source.is_dir():
-            exports = f"{self.remote}/generated-exports"
-            self._run("copy", str(source), f"{exports}/{session_id}", "--checksum")
-            self._run("delete", exports, "--min-age", "30d", missing=True)
+    def save_exports(self, session_id, paths):
+        target = f"{self.remote}/generated-exports/{validate_session_id(session_id)}"
+        for path in paths:
+            path = Path(path)
+            self._run("copyto", str(path), f"{target}/{path.name}", "--checksum")
+
+    def prune_exports(self):
+        self._run("delete", f"{self.remote}/generated-exports", "--min-age", "30d", missing=True)

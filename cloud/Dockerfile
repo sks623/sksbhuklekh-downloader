@@ -15,7 +15,7 @@ RUN useradd --create-home bhulekh \
 COPY --chown=bhulekh:bhulekh main.py launcher.py ./
 COPY --chown=bhulekh:bhulekh src/ ./src/
 COPY --chown=bhulekh:bhulekh data/ ./data/
-COPY --chown=bhulekh:bhulekh cloud/__init__.py cloud/run_scrape.py cloud/checkpoints.py cloud/drive_sync.py cloud/job_control.py ./cloud/
+COPY --chown=bhulekh:bhulekh cloud/__init__.py cloud/run_scrape.py cloud/checkpoints.py cloud/drive_sync.py cloud/job_control.py cloud/village_exports.py ./cloud/
 USER bhulekh
 RUN python main.py --self-test --self-test-browser
 ENTRYPOINT ["python", "-m", "cloud.run_scrape"]

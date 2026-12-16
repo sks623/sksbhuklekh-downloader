@@ -50,10 +50,10 @@ def rclone_config_file(rclone_conf=None):
         yield existing
 
 
-def _build_pull_includes(village_keys):
+def _build_pull_includes(village_keys, *, exact=False):
     keys = [validate_village_key(k) for k in dict.fromkeys(village_keys)]
     lines = ["/migration.json"]
-    if len(keys) > 25:
+    if len(keys) > 25 and not exact:
         tahasils = sorted({k.rsplit("/", 1)[0] for k in keys})
         for dt in tahasils:
             lines.extend([f"/records/{dt}/**", f"/manifests/{dt}/**", f"/indexes/{dt}/**"])
@@ -106,12 +106,12 @@ def _run_rclone_copy(source, dest, include_lines, config_path, runner=subprocess
         inc_path.unlink(missing_ok=True)
 
 
-def pull_for_villages(data_root, village_keys, remote_base=None, rclone_conf=None, runner=subprocess.run):
+def pull_for_villages(data_root, village_keys, remote_base=None, rclone_conf=None, runner=subprocess.run, *, exact=False):
     """Download existing records/manifests/indexes for selected villages from Google Drive."""
     root = Path(data_root)
     root.mkdir(parents=True, exist_ok=True)
     remote = (remote_base or os.environ.get("GDRIVE_REMOTE_BASE") or DEFAULT_REMOTE_BASE).rstrip("/")
-    includes = _build_pull_includes(village_keys)
+    includes = _build_pull_includes(village_keys, exact=exact)
     with rclone_config_file(rclone_conf) as cfg:
         proc = _run_rclone_copy(remote, str(root), includes, cfg, runner=runner)
     # rclone exit code 3 (directory not found) is expected on the very first run before Drive has data.

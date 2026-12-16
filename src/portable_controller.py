@@ -68,6 +68,9 @@ class PortableController:
         self.error = ''
         self.borrowers = 0
         self.previous_checkpoint = None
+        self.render_default_export = True
+        self.cached_discovery = {}
+        self.prepare_browser = None
 
     async def open(self):
         self.lock.acquire()
@@ -180,6 +183,8 @@ class PortableController:
         return self.progress()
 
     async def _new_browser(self, lane):
+        if self.prepare_browser:
+            await self.prepare_browser()
         while self.borrowers:
             if self.session['status']!='running': raise asyncio.CancelledError()
             await asyncio.sleep(.05)
@@ -223,6 +228,11 @@ class PortableController:
                 while not queue.empty() and self.session['status']=='running':
                     village = queue.get_nowait(); key = village_key(village)
                     self.session['villages'][key]['status']='discovering'
+                    cached = self.cached_discovery.get(key)
+                    if cached and all(self._fresh(record_key(village, row['text'])) for row in cached):
+                        self.dispatcher.register(village, cached, self._fresh)
+                        await self.persist()
+                        continue
                     khatas, error = None, ''
                     for _ in range(2):
                         try:
@@ -249,6 +259,8 @@ class PortableController:
                         khatas=mapped
                     if (not khatas or needs_mapping) and self.session['status']=='running':
                         # Fallback borrows a configured browser slot; never creates an extra browser.
+                        if self.prepare_browser:
+                            await self.prepare_browser()
                         await self._borrow_slot()
                         try:
                             client = self.factory(browser_child)
@@ -450,7 +462,7 @@ class PortableController:
                     if item and item['session_id']==self.session['id']: t.update(status='done',token=None)
                     elif t['status'] in ('inflight','saving'): t.update(status='deferred',token=None)
                 await self.persist()
-                if self.session['status'].startswith('completed'):
+                if self.render_default_export and self.session['status'].startswith('completed'):
                     start=time.monotonic()
                     self.session['export']=await self.writer.call('export',copy.deepcopy(self.session),timeout=120)
                     self.session['export']['seconds']=time.monotonic()-start

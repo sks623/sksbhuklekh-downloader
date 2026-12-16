@@ -362,6 +362,20 @@ async def test_runner_cutoff_publishes_checkpoint_before_handoff(tmp_path, monke
 
     monkeypatch.setenv("GDRIVE_RCLONE_CONF", "[unused]\ntype = local\n")
     monkeypatch.setattr("cloud.run_scrape.DriveCheckpoints", Checkpoints)
+    class Library:
+        def __init__(self, _):
+            pass
+
+        def load(self):
+            pass
+
+        def fresh(self, _):
+            return False
+
+        def cached_discovery(self):
+            return {}
+
+    monkeypatch.setattr("cloud.run_scrape.VillageExports", Library)
     result = await run_cloud_scrape("6/3/503", data_root=tmp_path, control=Control(),
                                    controller_factory=Controller, cutoff_at=1)
     assert result["status"] == "continuing"
@@ -385,3 +399,146 @@ def test_telegram_progress_card_escapes_text_and_styles_actions(monkeypatch):
     force, files = card["reply_markup"]["inline_keyboard"][0]
     assert force["style"] == "danger" and force["callback_data"].endswith(":2")
     assert files["style"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_village_workbook_refresh_fetches_only_new_khata_and_reuses_current_file(tmp_path, monkeypatch):
+    import shutil
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import load_workbook
+
+    from src.portable_controller import PortableController
+    from src.portable_processes import ProcessClient, browser_child
+    from test_portable_processes import fake_browser
+
+    if not shutil.which("rclone"):
+        pytest.skip("rclone is unavailable")
+    remote = tmp_path / "drive"
+    monkeypatch.setenv("GDRIVE_RCLONE_CONF", "[local]\ntype = local\n")
+    monkeypatch.setenv("GDRIVE_REMOTE_BASE", f"local:{remote}")
+
+    inventory = ["1567"]
+    discovered = []
+    fetched = []
+    delivered = []
+    discovery_unavailable = False
+
+    def discover(village, timeout):
+        discovered.append(tuple(inventory))
+        if discovery_unavailable:
+            raise RuntimeError("Fixture portal unavailable")
+        return inventory[:]
+
+    def process_factory(target, *args):
+        if target is not browser_child:
+            return ProcessClient(target, *args)
+        client = ProcessClient(fake_browser, *args)
+        original_call = client.call
+
+        async def call(operation, payload=None, **kwargs):
+            if operation == "fetch":
+                fetched.append(payload["khata"])
+            if operation == "discover" and discovery_unavailable:
+                raise RuntimeError("Fixture browser discovery unavailable")
+            return await original_call(operation, payload, **kwargs)
+
+        client.call = call
+        return client
+
+    def controller(root):
+        return PortableController(root, process_factory=process_factory, discover=discover)
+
+    def send_document(self, path, caption=""):
+        with Path(path).open("rb") as handle:
+            workbook = load_workbook(handle, read_only=True)
+            try:
+                rows = iter(workbook["RoR Data"].values)
+                khata = next(rows).index("Khata")
+                delivered.append([str(row[khata]) for row in rows])
+            finally:
+                workbook.close()
+        return True
+
+    monkeypatch.setattr("cloud.run_scrape.TelegramNotifier.send_document", send_document)
+    options = {"workers": 1, "chat_id": "1", "status_message_id": 1,
+               "bot_token": "fixture", "controller_factory": controller}
+    monkeypatch.setattr("cloud.run_scrape.TelegramNotifier.edit_message", lambda *args: None)
+
+    first = await run_cloud_scrape("6/3/503", data_root=tmp_path / "first", **options)
+    assert first["metrics"]["saved"] == 1
+    assert fetched == ["1567"]
+    original_file = remote / "village-workbooks/6/3/503/Bhulekh.xlsx"
+    original_bytes = original_file.read_bytes()
+
+    inventory.append("10")
+
+    def no_controller(_):
+        pytest.fail("current Drive file should bypass scraper and browser startup")
+
+    await run_cloud_scrape("6/3/503", data_root=tmp_path / "fresh", install_browser=True,
+                           **{**options, "controller_factory": no_controller})
+    assert discovered == [("1567",)]
+    assert original_file.read_bytes() == original_bytes
+
+    catalog_path = remote / "village-workbooks/catalog-v1.json"
+    catalog = json.loads(catalog_path.read_text())
+    catalog["6/3/503"]["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+    catalog_path.write_text(json.dumps(catalog))
+    second = await run_cloud_scrape("6/3/503", data_root=tmp_path / "stale",
+                                    export_only=True, resume_session=first["session_id"], **options)
+    assert second["metrics"]["saved"] == 1
+    assert second["metrics"]["reused"] == 1
+    assert fetched == ["1567", "10"]
+    assert discovered == [("1567",), ("1567", "10")]
+    assert original_file.read_bytes() != original_bytes
+
+    await run_cloud_scrape("6/3/503", data_root=tmp_path / "repeat", export_only=True,
+                           **{**options, "controller_factory": no_controller})
+    assert delivered == [["1567"], ["1567"], ["10", "1567"], ["10", "1567"]]
+
+    catalog = json.loads(catalog_path.read_text())
+    catalog["6/3/503"]["checked_at"] = (datetime.now(timezone.utc) - timedelta(days=11)).isoformat()
+    catalog_path.write_text(json.dumps(catalog))
+    current_bytes = original_file.read_bytes()
+    discovery_unavailable = True
+    partial = await run_cloud_scrape("6/3/503", data_root=tmp_path / "outage",
+                                     export_only=True, **options)
+    assert partial["status"] == "completed_with_unresolved"
+    assert fetched == ["1567", "10"]
+    assert original_file.read_bytes() == current_bytes
+    assert json.loads(catalog_path.read_text()) == catalog
+
+
+@pytest.mark.asyncio
+async def test_export_delivery_can_start_before_drive_upload_finishes(tmp_path, monkeypatch):
+    import asyncio
+    from cloud.run_scrape import PhaseTimings, TelegramNotifier, deliver_exports
+
+    workbook = tmp_path / "village.xlsx"
+    workbook.write_bytes(b"workbook")
+    started = asyncio.Event()
+    delivered = asyncio.Event()
+    observations = []
+    loop = asyncio.get_running_loop()
+
+    async def upload():
+        started.set()
+        await asyncio.wait_for(delivered.wait(), 2)
+
+    def send_document(self, path, caption=""):
+        loop.call_soon_threadsafe(delivered.set)
+        return True
+
+    async def notify(text, final=False):
+        observations.append(text)
+
+    monkeypatch.setattr(TelegramNotifier, "send_document", send_document)
+    result = await deliver_exports(
+        {"files": [{"path": str(workbook)}]}, "per_village",
+        {"session": {"status": "completed"}}, "a" * 32, [{}],
+        TelegramNotifier("fixture", "123"), notify, None, PhaseTimings(), 0, publish=upload,
+    )
+    assert started.is_set() and delivered.is_set()
+    assert result["sent_files"] == [str(workbook)]
+    assert "Drive export upload failed" not in observations[-1]

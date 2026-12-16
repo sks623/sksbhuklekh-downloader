@@ -37,7 +37,7 @@ on:
         description: "Cloud operation"
         default: scrape
         type: choice
-        options: [scrape, files, retry, diagnose]
+        options: [scrape, files, retry, diagnose, prune]
       experimental_workers:
         description: "Opt into up to 20 workers and failure cooldowns"
         type: boolean
@@ -50,15 +50,24 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   scrape:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
-      - name: Set the job deadline
+      - name: Set the job deadline and record runner wait
         if: inputs.operation != 'diagnose'
-        run: echo "BHULEKH_CUTOFF_AT=$(($(date +%s) + 325 * 60))" >> "$GITHUB_ENV"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          started=$(date +%s)
+          echo "BHULEKH_RUNNER_STARTED_AT=$started" >> "$GITHUB_ENV"
+          echo "BHULEKH_CUTOFF_AT=$((started + 325 * 60))" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]] && created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at) && created_epoch=$(date -d "$created" +%s); then
+            echo "BHULEKH_QUEUE_SECONDS=$((started - created_epoch))" >> "$GITHUB_ENV"
+          fi
 
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -71,18 +80,16 @@ jobs:
 
       - name: Install rclone
         run: |
-          sudo apt-get update
-          sudo apt-get install -y rclone
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y rclone
+          fi
 
       - uses: actions/cache@v4
         if: inputs.operation != 'diagnose'
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
-
-      - name: Install matching Chromium and system libraries
-        if: inputs.operation != 'diagnose'
-        run: python -m playwright install --with-deps chromium
 
       - name: Run headless scraper
         env:
@@ -103,12 +110,12 @@ jobs:
           BHULEKH_OPERATION: ${{ inputs.operation }}
           BHULEKH_EXPERIMENTAL: ${{ inputs.experimental_workers }}
         run: |
-          if [[ "$BHULEKH_OPERATION" == "diagnose" ]]; then
-            python -m cloud.run_scrape --villages "$BHULEKH_VILLAGES" --diagnose
-            exit $?
-          fi
+          case "$BHULEKH_OPERATION" in
+            diagnose) exec python -m cloud.run_scrape --villages "$BHULEKH_VILLAGES" --diagnose ;;
+            prune) exec python -m cloud.run_scrape --villages "$BHULEKH_VILLAGES" --prune-exports ;;
+          esac
           args=(
-            --villages "$BHULEKH_VILLAGES" --workers "$BHULEKH_WORKERS"
+            --install-browser --villages "$BHULEKH_VILLAGES" --workers "$BHULEKH_WORKERS"
             --export-mode "$BHULEKH_EXPORT_MODE" --chat-id "$BHULEKH_CHAT_ID"
             --status-message-id "$BHULEKH_MESSAGE_ID"
             --job-id "$BHULEKH_JOB_ID" --generation "$BHULEKH_GENERATION"
