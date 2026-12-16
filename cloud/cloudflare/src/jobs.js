@@ -1,3 +1,5 @@
+import { formatCard, jobButton } from './telegram_ui.js';
+
 // One coordinator for the shared Drive library.
 function coordinator(env) {
   return env.JOBS.get(env.JOBS.idFromName('shared-drive'));
@@ -229,20 +231,22 @@ export class Jobs {
       if (ended && ended.inputs.status_message_id) {
         const completed = ['completed', 'completed_with_unresolved'].includes(ended.status);
         const buttons = [];
-        if (completed) buttons.push({ text: 'Get files', callback_data: `job:files:${id}` });
-        if (ended.status === 'completed_with_unresolved') buttons.push({
-          text: 'Retry unresolved', callback_data: `job:retry:${id}`,
-        });
-        if (!completed && ended.session) buttons.push({ text: 'Resume', callback_data: `job:resume:${id}` });
-        if (!completed) buttons.push({ text: 'Start again', callback_data: `job:restart:${id}` });
-        buttons.push({ text: 'New session', callback_data: `job:new:${id}` });
+        if (completed) buttons.push(jobButton('files', 'Get files', id));
+        if (ended.status === 'completed_with_unresolved') buttons.push(jobButton('retry', 'Retry unresolved', id));
+        if (!completed && ended.session) buttons.push(jobButton('resume', 'Resume', id));
+        if (!completed) buttons.push(jobButton('restart', 'Start again', id));
+        buttons.push(jobButton('new', 'New session', id));
         const reply_markup = { inline_keyboard: [buttons] };
+        const text = completed
+          ? '📁 Bhulekh · Checkpoint saved\nFile delivery was interrupted. Tap Get files to try again.'
+          : `⏸ Bhulekh · ${ended.status === 'stopped' ? 'Stopped' : 'GitHub job interrupted'}\n${ended.session
+            ? 'Resume from the last confirmed Drive checkpoint.'
+            : 'No checkpoint was confirmed. Start again or choose a new session.'}`;
         await fetch(`https://api.telegram.org/bot${this.env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: ended.inputs.chat_id,
             message_id: Number(ended.inputs.status_message_id), reply_markup,
-            text: completed ? 'Scrape checkpoint saved. File delivery was interrupted. Tap Get files to try again.' :
-              `${ended.status === 'stopped' ? 'Stopped' : 'GitHub job interrupted'}. ${ended.session ? 'Resume from the last confirmed Drive checkpoint.' : 'No checkpoint was confirmed. Start again or choose a new session.'}`,
+            parse_mode: 'HTML', text: formatCard(text),
           }),
         });
       }

@@ -1,5 +1,6 @@
 import catalog from './catalog_index.js';
 import { jobCommand } from './jobs.js';
+import { formatCard, jobButton } from './telegram_ui.js';
 export { Jobs } from './jobs.js';
 
 const VILLAGE_PAGE_SIZE = 10;
@@ -135,12 +136,12 @@ export function buildDistrictsView(state) {
   }
   if (selectionCount(state) > 0) {
     rows.push([
-      { text: `🚀 Start Download (${selectionCount(state)})`, callback_data: 'go' },
-      { text: '🧹 Clear', callback_data: 'clr' },
+      { text: `🚀 Start Download (${selectionCount(state)})`, callback_data: 'go', style: 'success' },
+      { text: '🧹 Clear', callback_data: 'clr', style: 'danger' },
     ]);
   }
   const text =
-    `Bhulekh Odisha Cloud Scraper\n` +
+    `🗺️ Bhulekh Odisha\n` +
     `${selectionSummaryText(state)}\n\n` +
     `Select a District (30 available):`;
   return { text, reply_markup: { inline_keyboard: rows } };
@@ -173,7 +174,7 @@ export function buildTahasilsView(state, dCode, page = 0) {
 
   const dName = district ? formatPlaceLabel(district[0], district[1], district[2]) : dCode;
   const text =
-    `District: ${dName}\n` +
+    `📍 ${dName}\n` +
     `${selectionSummaryText(state)}\n\n` +
     `Select a Tahasil (${list.length} available):`;
   return { text, reply_markup: { inline_keyboard: rows } };
@@ -199,6 +200,7 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
       {
         text: `${mark} ${formatPlaceLabel(vCode, odia, english, true)}`,
         callback_data: `v:${dCode}/${tCode}/${vCode}`,
+        ...(checked ? { style: 'success' } : {}),
       },
     ]);
   }
@@ -213,8 +215,8 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
   }
 
   rows.push([
-    { text: '🔍 Search in Chat', callback_data: `srch:${dCode}/${tCode}` },
-    { text: '🔎 Inline Search', switch_inline_query_current_chat: `${dCode}/${tCode} ` },
+    { text: '🔍 Search in Chat', callback_data: `srch:${dCode}/${tCode}`, style: 'primary' },
+    { text: '🔎 Inline Search', switch_inline_query_current_chat: `${dCode}/${tCode} `, style: 'primary' },
   ]);
 
   if (searchQuery) {
@@ -226,8 +228,9 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
     {
       text: tahasilAllSelected ? '☑️ Tahasil Selected (Tap to Undo)' : `☑️ Select All (${allInTahasil.length})`,
       callback_data: `sa:${dCode}/${tCode}`,
+      style: tahasilAllSelected ? 'success' : 'primary',
     },
-    { text: '🧹 Clear All', callback_data: 'clr' },
+    { text: '🧹 Clear All', callback_data: 'clr', style: 'danger' },
   ]);
 
   rows.push([
@@ -241,7 +244,7 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
   const count = selectionCount(state);
   rows.push([
     { text: '⬅️ Tahasils', callback_data: `d:${dCode}:0` },
-    { text: count > 0 ? `🚀 Start Download (${count})` : '🚀 Start Download', callback_data: 'go' },
+    { text: count > 0 ? `🚀 Start Download (${count})` : '🚀 Start Download', callback_data: 'go', style: 'success' },
   ]);
 
   const dName = district ? formatPlaceLabel(district[0], district[1], district[2]) : dCode;
@@ -251,7 +254,7 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
     : `Villages: ${allInTahasil.length} total`;
 
   const text =
-    `${dName} -> ${tName}\n` +
+    `📍 ${dName} › ${tName}\n` +
     `${filterLine}\n` +
     `${selectionSummaryText(state)}`;
 
@@ -264,15 +267,17 @@ function buildWorkersView(state) {
     choices.slice(0, 4).map(n => ({
       text: state.workers === n ? `✅ ${n}` : `${n}`,
       callback_data: `w:${n}`,
+      ...(state.workers === n ? { style: 'success' } : {}),
     })),
     choices.slice(4).map(n => ({
       text: state.workers === n ? `✅ ${n}` : `${n}`,
       callback_data: `w:${n}`,
+      ...(state.workers === n ? { style: 'success' } : {}),
     })),
     [{ text: '⬅️ Back to Villages', callback_data: `t:${state.district}:${state.tahasil}:${state.page || 0}` }],
   ];
   return {
-    text: `Select concurrent headless browser workers (default 7, max 15):\nCurrent: ${state.workers}`,
+    text: `⚙️ Browser workers\nCurrent: ${state.workers} · Default: 7 · Maximum: 15`,
     reply_markup: { inline_keyboard: rows },
   };
 }
@@ -325,12 +330,15 @@ async function saveState(env, chatId, state) {
 
 function activeControls(id, generation) {
   return { inline_keyboard: [[
-    { text: 'Stop', callback_data: `job:stop:${id}` },
-    { text: 'Force stop', callback_data: `job:force:${id}:${generation}` },
+    jobButton('stop', 'Stop', id),
+    jobButton('force', 'Force stop', id, generation),
   ]] };
 }
 
 async function tg(env, method, payload) {
+  if (['sendMessage', 'editMessageText'].includes(method) && !payload.parse_mode) {
+    payload = { ...payload, text: formatCard(payload.text), parse_mode: 'HTML' };
+  }
   const resp = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -391,7 +399,7 @@ async function handleCallback(env, query) {
       await renderCurrentView(env, chatId, null, menu, true);
     } else if (['resume', 'restart', 'retry', 'files'].includes(action) && messageId) {
       await tg(env, 'editMessageText', {
-        chat_id: chatId, message_id: messageId, text: 'Bhulekh · Queued on GitHub',
+        chat_id: chatId, message_id: messageId, text: '⏳ Bhulekh · Queued on GitHub',
         reply_markup: activeControls(id, result.generation),
       });
     }
@@ -499,7 +507,7 @@ async function handleCallback(env, query) {
     await tg(env, 'answerCallbackQuery', { callback_query_id: query.id, text: 'Submitting download…' });
     const id = crypto.randomUUID().replaceAll('-', '');
     const statusMsg = await tg(env, 'sendMessage', {
-      chat_id: chatId, text: `Bhulekh · Queued\n${selectionCount(state)} villages · ${state.workers} workers`,
+      chat_id: chatId, text: `⏳ Bhulekh · Queued\n${selectionCount(state)} villages · ${state.workers} workers`,
       reply_markup: activeControls(id, 1),
     });
     const statusMsgId = statusMsg?.result?.message_id;

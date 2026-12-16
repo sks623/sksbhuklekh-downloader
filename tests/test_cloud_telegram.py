@@ -367,3 +367,21 @@ async def test_runner_cutoff_publishes_checkpoint_before_handoff(tmp_path, monke
     assert result["status"] == "continuing"
     assert events == ["claim", "verify", "restore", "open", "poll", "start", "poll",
                       "pause", "save", "checkpoint", "continue", "close"]
+
+
+def test_telegram_progress_card_escapes_text_and_styles_actions(monkeypatch):
+    from cloud.run_scrape import TelegramNotifier
+
+    notifier = TelegramNotifier("token", "42")
+    notifier.job_id = "a" * 32
+    notifier.generation = 2
+    notifier.controls = (("force", "Force stop"), ("files", "Get files"))
+    edits = []
+    monkeypatch.setattr(notifier, "_post_json", lambda method, payload: edits.append(payload) or {"ok": True})
+    notifier.edit_message(1, "Bhulekh <A>\n██░░ 50% · 1/2\nA & B")
+    card, = edits
+    assert card["parse_mode"] == "HTML"
+    assert card["text"] == "<b>Bhulekh &lt;A&gt;</b>\n\n<code>██░░</code> <b>50% · 1/2</b>\nA &amp; B"
+    force, files = card["reply_markup"]["inline_keyboard"][0]
+    assert force["style"] == "danger" and force["callback_data"].endswith(":2")
+    assert files["style"] == "success"

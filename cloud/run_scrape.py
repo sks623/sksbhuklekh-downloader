@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import time
 import uuid
+from html import escape
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -24,6 +25,22 @@ from cloud.job_control import JobControl
 
 TELEGRAM_MAX_BYTES = 49 * 1024 * 1024
 TERMINAL_STATUSES = {"completed", "completed_with_unresolved", "paused", "stopped"}
+BUTTON_STYLES = {
+    "stop": "danger", "force": "danger", "resume": "success", "files": "success",
+    "restart": "primary", "retry": "primary", "new": "primary",
+}
+
+
+def format_telegram_card(text):
+    title, *lines = text.splitlines()
+    body = []
+    for line in lines:
+        if line.startswith(("█", "░")):
+            bar, _, label = line.partition(" ")
+            body.append(f"<code>{bar}</code> <b>{escape(label)}</b>")
+        else:
+            body.append(escape(line))
+    return f"<b>{escape(title)}</b>" + ("\n\n" + "\n".join(body) if body else "")
 
 
 def expand_village_keys(raw_value, catalog=None):
@@ -109,13 +126,16 @@ class TelegramNotifier:
     def edit_message(self, message_id, text):
         if not message_id or time.monotonic() < self.retry_at:
             return
-        signature = (text, self.controls)
+        signature = (text, self.controls, self.generation)
         if signature == self.last_text:
             return
-        payload = {"chat_id": self.chat_id, "message_id": int(message_id), "text": text}
+        payload = {
+            "chat_id": self.chat_id, "message_id": int(message_id),
+            "text": format_telegram_card(text), "parse_mode": "HTML",
+        }
         if self.job_id:
             payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": label, "callback_data": (
+                {"text": label, "style": BUTTON_STYLES[action], "callback_data": (
                     f"job:{action}:{self.job_id}:{self.generation}" if action == "force"
                     else f"job:{action}:{self.job_id}"
                 )}
@@ -189,8 +209,12 @@ def format_progress_text(snapshot, total_villages, elapsed_seconds, export_mode)
     else:
         progress = f"{available:,}/{assigned:,} khatas available"
     reason = f"\n{session['reason']}" if session.get("reason") else ""
+    icon = {
+        "completed": "✅", "completed_with_unresolved": "⚠️",
+        "paused": "⏸", "stopped": "⏹",
+    }.get(status, "🔎" if metrics.get("provisional") else "⬇️")
     return (
-        f"Bhulekh · {status.replace('_', ' ').title()}\n"
+        f"{icon} Bhulekh · {status.replace('_', ' ').title()}\n"
         f"{stage.title()} | {'Per-Village' if export_mode == 'per_village' else 'Combined'}\n"
         f"Villages · {v_done:,}/{total_villages:,} discovered · {complete:,} complete · {v_unres:,} unresolved\n"
         f"{progress}\n"

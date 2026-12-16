@@ -126,8 +126,10 @@ test('Telegram clears stale village selections and shows actionable buttons in t
   await callback('go');
   const input = dispatches[0].inputs;
   assert.equal(input.village_keys, '6/3/502');
-  const card = telegram.find(event => event.method === 'sendMessage' && event.text.startsWith('Bhulekh · Queued'));
+  const card = telegram.find(event => event.method === 'sendMessage' && event.text.startsWith('<b>⏳ Bhulekh · Queued'));
   assert.deepEqual(card.reply_markup.inline_keyboard[0].map(button => button.text), ['Stop', 'Force stop']);
+  assert.deepEqual(card.reply_markup.inline_keyboard[0].map(button => button.style), ['danger', 'danger']);
+  assert.equal(card.parse_mode, 'HTML');
   assert.match(telegram.at(-1).text, /Selected: 0 village/);
   await callback(card.reply_markup.inline_keyboard[0][0].callback_data);
   assert.equal(commands.get(`job:${input.job_id}`).stop, true);
