@@ -566,7 +566,9 @@ def diagnose_configuration(villages):
     try:
         JobControl(uuid.uuid4().hex, 1).verify_access()
         print("Cloudflare coordinator authentication passed.")
-    except (OSError, ValueError, RuntimeError) as exc:
+    except RuntimeError as exc:
+        errors.append(("Coordinator", str(exc)))
+    except (OSError, ValueError) as exc:
         errors.append(("Coordinator", control_failure(exc)))
 
     config = os.environ.get("GDRIVE_RCLONE_CONF", "").strip()
