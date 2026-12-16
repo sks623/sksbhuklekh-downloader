@@ -7,6 +7,7 @@ import mimetypes
 import multiprocessing
 import os
 import time
+import tempfile
 import uuid
 from html import escape
 from pathlib import Path
@@ -21,7 +22,7 @@ from src.portable_processes import ProcessClient
 from src.presentation_exports import presentation_child
 from cloud.drive_sync import drive_configured
 from cloud.checkpoints import DriveCheckpoints
-from cloud.job_control import JobControl
+from cloud.job_control import JobControl, control_failure
 
 TELEGRAM_MAX_BYTES = 49 * 1024 * 1024
 TERMINAL_STATUSES = {"completed", "completed_with_unresolved", "paused", "stopped"}
@@ -325,7 +326,13 @@ async def run_cloud_scrape(
             await asyncio.sleep(delay)
             await asyncio.to_thread(notifier.edit_message, status_message_id, text)
 
-    if control and (await control.call("claim"))["stop"]:
+    try:
+        claim = await control.call("claim") if control else {}
+    except (OSError, ValueError) as exc:
+        reason = control_failure(exc)
+        await notify(f"Download could not start. {reason}", final=True)
+        raise SystemExit(f"::error title=Cloudflare job startup::{reason}") from None
+    if claim.get("stop"):
         await control.call("finish", status="stopped")
         notifier.controls = (("files", "Get files"), ("new", "New session")) if export_only else recovery_controls(resume_session)
         await notify("Stopped before scraping started.")
@@ -341,7 +348,7 @@ async def run_cloud_scrape(
     if sync_drive:
         if not drive_configured():
             await storage_failed("Download could not start. Google Drive credentials are missing.")
-            raise RuntimeError("Google Drive credentials are required for cloud downloads")
+            raise SystemExit("::error title=Drive startup::GitHub Actions secret GDRIVE_BOT_RCLONE_CONF is missing.")
         checkpoints = DriveCheckpoints(data_root, expanded_keys, os.environ.get("GDRIVE_RCLONE_CONF"),
                                        os.environ.get("GDRIVE_REMOTE_BASE"))
         await notify(f"Restoring data for {len(selected_villages):,} villages from Google Drive…")
@@ -554,6 +561,39 @@ async def run_cloud_scrape(
     }
 
 
+def diagnose_configuration(villages):
+    errors = []
+    try:
+        JobControl(uuid.uuid4().hex, 1).verify_access()
+        print("Cloudflare coordinator authentication passed.")
+    except (OSError, ValueError, RuntimeError) as exc:
+        errors.append(("Coordinator", control_failure(exc)))
+
+    config = os.environ.get("GDRIVE_RCLONE_CONF", "").strip()
+    if not config:
+        errors.append(("Drive", "GDRIVE_BOT_RCLONE_CONF is missing."))
+    else:
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                checkpoints = DriveCheckpoints(directory, expand_village_keys(villages), config,
+                                               os.environ.get("GDRIVE_REMOTE_BASE"))
+                checkpoints.verify_access()
+                checkpoints.restore()
+            print("Dedicated Drive write, read and restore checks passed.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Emit only the safe operation summary. Restore errors can contain remote details.
+            detail = str(exc)
+            if not detail.startswith(("Drive copyto failed", "Drive cat failed")):
+                detail = "Check the dedicated Drive remote configuration and folder permissions."
+            errors.append(("Drive", detail))
+
+    if not os.environ.get("TELEGRAM_BOT_TOKEN", "").strip():
+        errors.append(("Telegram", "TELEGRAM_BOT_TOKEN is missing in GitHub Actions."))
+    for component, message in errors:
+        print(f"::error title=Bhulekh {component} configuration::{message}")
+    return 1 if errors else 0
+
+
 def main():
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser(description="Run Bhulekh Portable scraper headlessly in the cloud.")
@@ -571,13 +611,25 @@ def main():
     parser.add_argument("--export-only", action="store_true")
     parser.add_argument("--cutoff-at", type=float)
     parser.add_argument("--experimental-workers", action="store_true")
+    parser.add_argument("--diagnose", action="store_true")
     args = parser.parse_args()
+    if args.diagnose:
+        raise SystemExit(diagnose_configuration(args.villages))
     if (args.export_only or args.retry_unresolved) and not args.resume_session:
         parser.error("--export-only and --retry-unresolved require --resume-session")
     if args.resume_session:
         from cloud.drive_sync import validate_session_id
         validate_session_id(args.resume_session)
-    control = JobControl(args.job_id, args.generation) if args.job_id else None
+    try:
+        control = JobControl(args.job_id, args.generation) if args.job_id else None
+    except ValueError as exc:
+        notifier = TelegramNotifier(os.environ.get("TELEGRAM_BOT_TOKEN", ""), args.chat_id)
+        if notifier.enabled and args.status_message_id:
+            notifier.job_id = args.job_id
+            notifier.generation = args.generation
+            notifier.controls = recovery_controls(bool(args.resume_session))
+            notifier.edit_message(args.status_message_id, f"Download could not start. {exc}")
+        raise SystemExit(f"::error title=Cloudflare configuration::{exc}") from None
 
     result = asyncio.run(
         run_cloud_scrape(

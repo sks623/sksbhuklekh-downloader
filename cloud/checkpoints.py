@@ -33,6 +33,15 @@ class DriveCheckpoints:
             return proc.stdout
         if missing and proc.returncode in (3, 4):
             return None
+        error = proc.stderr.decode(errors="replace").lower()
+        for markers, hint in [
+            (("didn't find section", "config file not found"), "Check the rclone remote name and config section."),
+            (("invalid_grant", "invalid_client", "unable to refresh", "no token"), "Reauthorize the dedicated Google account."),
+            (("403", "insufficient", "forbidden"), "Check Google Drive API access and folder write permissions."),
+            (("directory not found", "404"), "Check the dedicated Drive folder and remote base."),
+        ]:
+            if any(marker in error for marker in markers):
+                raise RuntimeError(f"Drive {args[0]} failed. {hint}")
         raise RuntimeError(f"Drive {args[0]} failed (exit {proc.returncode})")
 
     def _selected(self, name, session_id):

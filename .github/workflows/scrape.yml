@@ -37,7 +37,7 @@ on:
         description: "Cloud operation"
         default: scrape
         type: choice
-        options: [scrape, files, retry]
+        options: [scrape, files, retry, diagnose]
       experimental_workers:
         description: "Opt into up to 20 workers and failure cooldowns"
         type: boolean
@@ -57,6 +57,7 @@ jobs:
     timeout-minutes: 350
     steps:
       - name: Set the job deadline
+        if: inputs.operation != 'diagnose'
         run: echo "BHULEKH_CUTOFF_AT=$(($(date +%s) + 325 * 60))" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
@@ -74,11 +75,13 @@ jobs:
           sudo apt-get install -y rclone
 
       - uses: actions/cache@v4
+        if: inputs.operation != 'diagnose'
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
 
       - name: Install matching Chromium and system libraries
+        if: inputs.operation != 'diagnose'
         run: python -m playwright install --with-deps chromium
 
       - name: Run headless scraper
@@ -100,6 +103,10 @@ jobs:
           BHULEKH_OPERATION: ${{ inputs.operation }}
           BHULEKH_EXPERIMENTAL: ${{ inputs.experimental_workers }}
         run: |
+          if [[ "$BHULEKH_OPERATION" == "diagnose" ]]; then
+            python -m cloud.run_scrape --villages "$BHULEKH_VILLAGES" --diagnose
+            exit $?
+          fi
           args=(
             --villages "$BHULEKH_VILLAGES" --workers "$BHULEKH_WORKERS"
             --export-mode "$BHULEKH_EXPORT_MODE" --chat-id "$BHULEKH_CHAT_ID"
