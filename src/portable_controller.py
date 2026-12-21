@@ -12,7 +12,7 @@ from pathlib import Path
 from src.catalog import Catalog,fetch_khatas
 from src.dispatcher import Dispatcher
 from src.portable_store import FolderLock, date, make_record, now, village_key,record_key,allocation_patch,apply_allocations
-from src.portable_processes import ProcessClient, browser_child, writer_child, discovery_child
+from src.portable_processes import ProcessClient, browser_child, shared_browser_child, writer_child, discovery_child
 
 
 def serialized_control(operation):
@@ -29,6 +29,7 @@ class PortableConfig:
     xml_timeout: float = 60
     launch_timeout: float = 20
     record_timeout: float = 30
+    first_attempt_timeout: float = 0.0
     fallback_timeout: float = 180
     close_timeout: float = 5
     writer_timeout: float = 10
@@ -36,8 +37,14 @@ class PortableConfig:
     health_backoff: float = 15
     health_timeout: float = 15
     error_pause_seconds: float = 30.0
+    adaptive_backoff: bool = False
+    restart_browser_on_error: int = 1
+    restart_on_retry: bool = True
+    async_save_queue: bool = False
     discovery_lanes: int = 10
     discover_first: bool = False
+    discovery_headstart_seconds: float = 0.0
+    tabs_per_browser: int = 1
     reuse_saved_forever: bool = False
     batch_persist_seconds: float = 0.0
     batch_persist_tasks: int = 1
@@ -54,14 +61,24 @@ class PortableConfig:
             raise ValueError('Recycle count must be a non-negative integer (0 disables recycling)')
         if not math.isfinite(self.error_pause_seconds) or self.error_pause_seconds < 0:
             raise ValueError('Error pause must be finite and non-negative')
+        if not math.isfinite(self.first_attempt_timeout) or self.first_attempt_timeout < 0:
+            raise ValueError('First attempt timeout must be finite and non-negative')
+        if type(self.restart_browser_on_error) is not int or self.restart_browser_on_error < 1:
+            raise ValueError('restart_browser_on_error must be an integer >= 1')
         if type(self.discovery_lanes) is not int or not 1 <= self.discovery_lanes <= 20:
             raise ValueError('Discovery lanes must be an integer between 1 and 20')
+        if not math.isfinite(self.discovery_headstart_seconds) or self.discovery_headstart_seconds < 0:
+            raise ValueError('Discovery headstart must be finite and non-negative')
+        if type(self.tabs_per_browser) is not int or not 1 <= self.tabs_per_browser <= 10:
+            raise ValueError('tabs_per_browser must be an integer between 1 and 10')
         if not math.isfinite(self.batch_persist_seconds) or self.batch_persist_seconds < 0:
             raise ValueError('Batch persist interval must be finite and non-negative')
         if type(self.batch_persist_tasks) is not int or self.batch_persist_tasks < 1:
             raise ValueError('Batch persist task count must be at least 1')
         non_deadline = {'experimental_workers', 'workers', 'recycle_after', 'error_pause_seconds',
-                        'discovery_lanes', 'discover_first', 'reuse_saved_forever',
+                        'first_attempt_timeout', 'adaptive_backoff', 'restart_browser_on_error',
+                        'restart_on_retry', 'async_save_queue', 'discovery_lanes', 'discover_first',
+                        'discovery_headstart_seconds', 'tabs_per_browser', 'reuse_saved_forever',
                         'batch_persist_seconds', 'batch_persist_tasks'}
         deadlines = {key: value for key, value in asdict(self).items() if key not in non_deadline}
         if any(not math.isfinite(value) or value <= 0 for value in deadlines.values()):
@@ -77,6 +94,9 @@ class PortableController:
         self.latest, self.session, self.dispatcher = {}, None, None
         self.runner = None
         self.clients, self.lanes = {}, {}
+        self.shared_pools = {}
+        self.shared_pool_locks = {}
+        self.save_queue = None
         self.checkpoint_lock = asyncio.Lock()
         self.control_lock = asyncio.Lock()
         self.browser_slots = None
@@ -334,10 +354,82 @@ class PortableController:
             return True
         return bool(date(item.get('expires_at')) and date(self.session['assessment_at']) < date(item['expires_at']))
 
+    async def _shared_pool(self, lane):
+        tabs_per = max(1, int(self.session['config'].get('tabs_per_browser', 1) or 1))
+        pool_id = (int(lane) - 1) // tabs_per
+        lock = self.shared_pool_locks.setdefault(pool_id, asyncio.Lock())
+        async with lock:
+            client = self.shared_pools.get(pool_id)
+            if client is not None and client.process.is_alive():
+                return pool_id, client
+            if client is not None:
+                client.kill()
+            if self.prepare_browser:
+                await self.prepare_browser()
+            client = self.factory(shared_browser_child)
+            await client.call('start', timeout=self.session['config']['launch_timeout'])
+            self.shared_pools[pool_id] = client
+            return pool_id, client
+
+    async def _close_shared_pools(self):
+        for pool_id, client in list(self.shared_pools.items()):
+            self.shared_pools.pop(pool_id, None)
+            try:
+                client.kill()
+            except Exception:
+                pass
+
+    async def _save_pump(self):
+        """Background writer draining completed records in batches so lanes never wait on fsync."""
+        while True:
+            first = await self.save_queue.get()
+            batch = [first]
+            while len(batch) < 50:
+                try:
+                    extra = self.save_queue.get_nowait()
+                    batch.append(extra)
+                except asyncio.QueueEmpty:
+                    break
+            items = [entry['item'] for entry in batch]
+            save_start = time.monotonic()
+            try:
+                await self.writer.call('save', items, timeout=self.session['config']['writer_timeout'])
+                elapsed = time.monotonic() - save_start
+                per_item = elapsed / max(1, len(batch))
+                for entry in batch:
+                    task = entry['task']
+                    item = entry['item']
+                    row = self.lanes.get(entry['lane'])
+                    if row is not None:
+                        row['save_seconds'] += per_item
+                        row['saved'] += 1
+                    self.latest[task['key']] = item
+                    task.update(status='done', error='', token=None)
+                await self.maybe_persist()
+            except Exception as exc:
+                for entry in batch:
+                    task = entry['task']
+                    if task['status'] != 'done':
+                        task['attempts'] = max(0, task['attempts'] - 1)
+                        task.update(status='deferred', token=None, error=str(exc))
+                self.request_stop(True, f'Storage write failed: {exc}')
+                self.writer.kill()
+                break
+            finally:
+                for _ in batch:
+                    self.save_queue.task_done()
+
     async def _lane(self,lane):
         browser = None; successes = 0; launch_failures = 0
         transient_failures = 0
-        self.lanes[lane] = {'phase':'waiting','saved':0,'restarts':0,'error_pauses':0,'pause_seconds':0.0,'last_progress':now(),'current':None,'fetch_seconds':0.0,'save_seconds':0.0}
+        consecutive_errors = 0
+        use_dedicated = int(self.session['config'].get('tabs_per_browser', 1) or 1) <= 1
+        shared_client = None
+        self.lanes[lane] = {
+            'phase':'waiting','saved':0,'restarts':0,'tab_resets':0,
+            'error_pauses':0,'pause_seconds':0.0,'last_progress':now(),
+            'current':None,'fetch_seconds':0.0,'save_seconds':0.0,
+        }
         while self.session['status']=='running':
             self.dispatcher.retry_ready()
             task = self.dispatcher.next(lane)
@@ -349,36 +441,69 @@ class PortableController:
             row.update(phase='starting',current={'village':task['village']['village_name'],'khata':task['khata'].strip()},last_progress=now())
             dispatched = False
             try:
-                if self.clients.get(lane) is not browser: browser=None
-                recycle_after = int(self.session['config'].get('recycle_after', 0) or 0)
-                if browser is None or (recycle_after > 0 and successes >= recycle_after) or task['attempts'] > 0:
-                    if browser:
-                        await self._discard(lane); row['restarts'] += 1
-                    browser = await self._new_browser(lane); successes=0
-                    launch_failures=0
-                token=uuid.uuid4().hex
+                cfg = self.session['config']
+                recycle_after = int(cfg.get('recycle_after', 0) or 0)
+                restart_on_retry = bool(cfg.get('restart_on_retry', True))
+                need_recycle = (recycle_after > 0 and successes >= recycle_after) or (restart_on_retry and task['attempts'] > 0)
+                if use_dedicated:
+                    if self.clients.get(lane) is not browser: browser = None
+                    if browser is None or not browser.process.is_alive() or need_recycle:
+                        if browser:
+                            await self._discard(lane); row['restarts'] += 1
+                        browser = await self._new_browser(lane); successes = 0
+                        launch_failures = 0
+                else:
+                    if shared_client is None or not shared_client.process.is_alive() or need_recycle:
+                        _, shared_client = await self._shared_pool(lane)
+                        await shared_client.call('open_tab', {'tab_id': lane}, timeout=cfg['launch_timeout'])
+                        successes = 0
+                        launch_failures = 0
+                token = uuid.uuid4().hex
+                attempt_timeout = (
+                    float(cfg['first_attempt_timeout'])
+                    if float(cfg.get('first_attempt_timeout', 0.0) or 0.0) > 0 and task['attempts'] == 0
+                    else float(cfg['record_timeout'])
+                )
                 task.update(token=token,attempts=task['attempts']+1,status='inflight',last_started=now())
-                if float(self.session['config'].get('batch_persist_seconds', 0.0) or 0.0) <= 0:
+                if float(cfg.get('batch_persist_seconds', 0.0) or 0.0) <= 0:
                     await self.persist()  # Persist attempt/ownership immediately when unbatched.
                 row.update(phase='fetching',last_progress=now())
-                dispatched=True
-                fetch_start=time.monotonic()
-                data = await browser.call('fetch',{'village':task['village'],'khata':task['khata'],'request_value':task.get('request_value'),'timeout':self.session['config']['record_timeout'],
-                    'respect_retry_after':self.session['config'].get('experimental_workers',False)},timeout=self.session['config']['record_timeout'])
-                row['fetch_seconds']+=time.monotonic()-fetch_start
-                if task['token']!=token: continue
-                task['status']='saving'; row['phase']='saving'
-                item=make_record(task['village'],task['khata'],data,self.session['id'],version_id=token)
-                save_start=time.monotonic()
-                await self.writer.call('save',[item],timeout=self.session['config']['writer_timeout'])
-                row['save_seconds']+=time.monotonic()-save_start
-                self.latest[task['key']]=item
-                task.update(status='done',error='',token=None)
-                successes += 1; row['saved'] += 1
-                row.update(last_progress=now(),phase='ready',current=None)
-                await self.maybe_persist()
-                self.failures=[]
+                dispatched = True
+                fetch_start = time.monotonic()
+                if use_dedicated:
+                    data = await browser.call(
+                        'fetch',
+                        {'village':task['village'],'khata':task['khata'],'request_value':task.get('request_value'),
+                         'timeout':attempt_timeout,'respect_retry_after':cfg.get('experimental_workers',False)},
+                        timeout=attempt_timeout,
+                    )
+                else:
+                    data = await shared_client.call(
+                        'fetch_tab',
+                        {'tab_id':lane,'village':task['village'],'khata':task['khata'],
+                         'request_value':task.get('request_value'),'timeout':attempt_timeout,
+                         'respect_retry_after':cfg.get('experimental_workers',False)},
+                        timeout=attempt_timeout,
+                    )
+                row['fetch_seconds'] += time.monotonic() - fetch_start
+                if task['token'] != token: continue
+                task['status'] = 'saving'; row['phase'] = 'saving'
+                item = make_record(task['village'], task['khata'], data, self.session['id'], version_id=token)
+                if self.save_queue is not None:
+                    await self.save_queue.put({'lane': lane, 'task': task, 'item': item})
+                else:
+                    save_start = time.monotonic()
+                    await self.writer.call('save', [item], timeout=cfg['writer_timeout'])
+                    row['save_seconds'] += time.monotonic() - save_start
+                    self.latest[task['key']] = item
+                    task.update(status='done', error='', token=None)
+                    row['saved'] += 1
+                    await self.maybe_persist()
+                successes += 1
+                row.update(last_progress=now(), phase='ready', current=None)
+                self.failures = []
                 transient_failures = 0
+                consecutive_errors = 0
             except asyncio.CancelledError:
                 if task['status'] not in ('done','reused'):
                     if task['status'] in ('inflight','saving') and self.session['status']!='running':
@@ -387,15 +512,50 @@ class PortableController:
                 raise
             except Exception as exc:
                 if task['status']=='done': raise
-                if row['phase']=='saving':
+                if row['phase']=='saving' and self.save_queue is None:
                     task['attempts']=max(0,task['attempts']-1)
                     self.request_stop(True,f'Storage write failed: {exc}')
-                    # Do this before browser close: cancellation can interrupt cleanup.
                     self.writer.kill()
+                cfg = self.session['config']
                 task.update(status='unresolved' if task['attempts']>=3 else 'deferred',error=str(exc),token=None)
-                row.update(phase='restarting',restarts=row['restarts']+1,last_progress=now())
+                consecutive_errors += 1
+                restart_threshold = int(cfg.get('restart_browser_on_error', 1) or 1)
+                proc_dead = (
+                    (use_dedicated and (browser is None or not browser.process.is_alive()))
+                    or (not use_dedicated and (shared_client is None or not shared_client.process.is_alive()))
+                )
+                must_restart_browser = proc_dead or consecutive_errors >= restart_threshold
                 self.log(f"{task['khata'].strip()}: {exc}",'WARNING',lane)
-                await self._discard(lane); browser=None; successes=0
+                if must_restart_browser:
+                    # 2nd+ consecutive error (or dead process): close this worker's browser/tab and launch a fresh dedicated browser ONLY for this worker.
+                    row.update(phase='restarting', restarts=row['restarts']+1, last_progress=now())
+                    if use_dedicated:
+                        await self._discard(lane); browser = None
+                    elif shared_client is not None:
+                        try:
+                            if shared_client.process.is_alive():
+                                await shared_client.call('close_tab', {'tab_id': lane}, timeout=cfg['close_timeout'])
+                        except Exception:
+                            pass
+                        shared_client = None
+                        use_dedicated = True  # Isolate the failing worker into its own fresh browser; siblings stay untouched!
+                    successes = 0
+                else:
+                    # 1st error on a live browser: reset only the tab and keep sibling/browser alive.
+                    row.update(phase='resetting_tab', tab_resets=row['tab_resets']+1, last_progress=now())
+                    try:
+                        if use_dedicated:
+                            await browser.call('reset_page', timeout=cfg['close_timeout'])
+                        else:
+                            await shared_client.call('reset_tab', {'tab_id': lane}, timeout=cfg['close_timeout'])
+                    except Exception:
+                        if use_dedicated:
+                            await self._discard(lane); browser = None
+                        else:
+                            shared_client = None
+                            use_dedicated = True
+                        row['restarts'] += 1
+                        successes = 0
                 if self.session['status']!='running': break
                 if not dispatched:
                     launch_failures+=1
@@ -412,7 +572,7 @@ class PortableController:
                             self.dispatcher.assign_villages()
                         else:self.dispatcher.balance()
                         self.log(f'Worker {lane} disabled after three launch failures; other workers continue','ERROR',lane)
-                        if len(disabled)>=self.session['config']['workers']:
+                        if len(disabled)>=cfg['workers']:
                             self.request_stop(True,'All browsers failed to launch after three attempts; work preserved')
                         await self.persist()
                         break
@@ -424,27 +584,37 @@ class PortableController:
                 message = str(exc)
                 throttled = message.startswith('PortalThrottle: ')
                 retry_after = int(message.split(': ', 1)[1]) if throttled else 0
-                error_pause = float(self.session['config'].get('error_pause_seconds', 0.0) or 0.0)
+                error_pause = float(cfg.get('error_pause_seconds', 0.0) or 0.0)
                 transient = (throttled or isinstance(exc, TimeoutError) or 'net::ERR_' in message or
                              message.startswith(('PortalError:', 'TimeoutError:', 'Subprocess')))
                 if dispatched and self.session['status'] == 'running' and task['status'] in ('deferred', 'unresolved'):
-                    if self.session['config'].get('experimental_workers') and transient:
+                    if cfg.get('adaptive_backoff', False):
+                        schedule = (2.0, 10.0, max(30.0, error_pause))
+                        base_delay = schedule[min(consecutive_errors - 1, len(schedule) - 1)]
+                        delay = max(base_delay, retry_after)
+                    elif cfg.get('experimental_workers') and transient:
                         transient_failures += 1
-                        row['phase'] = 'backoff'
                         delay = max(60 if transient_failures == 1 else 120, retry_after, error_pause)
                     elif error_pause > 0 or retry_after > 0:
-                        row['phase'] = 'backoff'
                         delay = max(error_pause, retry_after)
                     else:
                         delay = 0.0
                     if delay > 0:
+                        row['phase'] = 'backoff'
                         row['error_pauses'] = row.get('error_pauses', 0) + 1
                         row['pause_seconds'] = row.get('pause_seconds', 0.0) + delay
-                        self.log(f'Worker {lane} pausing {delay:.0f}s after error; other workers continue', 'WARNING', lane)
+                        action_note = 'restarting browser' if must_restart_browser else 'resetting tab'
+                        self.log(f'Worker {lane} pausing {delay:.0f}s ({action_note}, error #{consecutive_errors}); other workers continue', 'WARNING', lane)
                         end_pause = time.monotonic() + delay
                         while self.session['status'] == 'running' and time.monotonic() < end_pause:
                             await asyncio.sleep(min(0.5, end_pause - time.monotonic()))
-        await self._discard(lane)
+        if use_dedicated:
+            await self._discard(lane)
+        elif shared_client is not None and shared_client.process.is_alive():
+            try:
+                await shared_client.call('close_tab', {'tab_id': lane}, timeout=self.session['config']['close_timeout'])
+            except Exception:
+                pass
         self.lanes[lane]['phase']='disabled' if lane in self.session.get('disabled_workers',[]) else 'finished'
 
     async def _check_outage(self,lane,task):
@@ -483,25 +653,42 @@ class PortableController:
 
     async def _supervise(self):
         started=time.monotonic()
-        discover_first = bool(self.session['config'].get('discover_first', False))
+        cfg = self.session['config']
+        discover_first = bool(cfg.get('discover_first', False))
+        headstart = float(cfg.get('discovery_headstart_seconds', 0.0) or 0.0)
+        self.save_queue = asyncio.Queue(maxsize=200) if cfg.get('async_save_queue', False) else None
+        save_task = asyncio.create_task(self._save_pump()) if self.save_queue is not None else None
         children = []
+        if save_task is not None:
+            children.append(save_task)
         try:
             if discover_first:
                 # Phase 1: discover all queued villages first using concurrent async XML lanes.
                 discovery_task = asyncio.create_task(self._discover_villages())
                 children.append(discovery_task)
+                headstart_deadline = started + headstart if headstart > 0 else None
+                workers_started = False
                 while not discovery_task.done() and self.session['status'] == 'running':
+                    if (
+                        not workers_started
+                        and headstart_deadline is not None
+                        and time.monotonic() >= headstart_deadline
+                        and any(v.get('status') == 'discovered' for v in self.session['villages'].values())
+                    ):
+                        workers_started = True
+                        self.log(f'Starting workers early after {headstart:.0f}s while remaining XML completes', 'INFO')
+                        children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1, cfg['workers'] + 1))
                     await asyncio.sleep(.1)
                 if discovery_task.done() and not discovery_task.cancelled() and discovery_task.exception():
                     raise discovery_task.exception()
-                if self.session['status'] == 'running' and not self.dispatcher.terminal():
+                if self.session['status'] == 'running' and not self.dispatcher.terminal() and not workers_started:
                     # Phase 2: split N unstarted khatas evenly (N/workers) and launch all workers simultaneously.
                     self.dispatcher.balance()
                     await self.persist()
-                    children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1, self.session['config']['workers'] + 1))
+                    children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1, cfg['workers'] + 1))
             else:
                 children.append(asyncio.create_task(self._discover_villages()))
-                children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1,self.session['config']['workers']+1))
+                children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1,cfg['workers']+1))
             while self.session['status']=='running':
                 for child in children:
                     if child.done() and not child.cancelled() and child.exception(): raise child.exception()
@@ -514,9 +701,16 @@ class PortableController:
             self.session.update(status='paused',reason=f'Recovery required: {exc}')
             self.log(self.session['reason'],'ERROR')
         finally:
+            if self.save_queue is not None and save_task is not None and not save_task.done():
+                try:
+                    await asyncio.wait_for(self.save_queue.join(), 30)
+                except (asyncio.TimeoutError, Exception):
+                    pass
             for child in children: child.cancel()
             try: await asyncio.wait_for(asyncio.gather(*children,return_exceptions=True),self.session['config']['close_timeout']+1)
             except asyncio.TimeoutError: pass
+            self.save_queue = None
+            await self._close_shared_pools()
             for client in list(self.clients.values()): client.kill()
             self.clients.clear()
             for row in self.lanes.values():
@@ -571,6 +765,7 @@ class PortableController:
         if self.runner:
             try: await asyncio.wait_for(asyncio.shield(self.runner),12)
             except (asyncio.TimeoutError,asyncio.CancelledError): self.runner.cancel()
+        await self._close_shared_pools()
         for client in list(self.clients.values()): client.kill()
         if self.writer: self.writer.kill()
         self.lock.release()

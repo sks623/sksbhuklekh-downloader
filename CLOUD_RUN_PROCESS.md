@@ -29,7 +29,7 @@ Cloudflare Worker (`bhulekh-telegram-bot.imsks623.workers.dev`)
    └─ Calls Cloud Run Jobs API using `CLOUD_RUN_DISPATCHER_KEY`
    ▼
 Google Cloud Run Job (`bhulekh-download`, project `bhulekh-cloud-run-44718`, region `asia-south1`)
-   ├─ Image: `asia-south1-docker.pkg.dev/bhulekh-cloud-run-44718/bhulekh/downloader:cloud-run-v5`
+   ├─ Image: `asia-south1-docker.pkg.dev/bhulekh-cloud-run-44718/bhulekh/downloader:cloud-run-v6`
    ├─ Compute per execution: `4 vCPUs`, `16 GiB RAM`, `--tasks 1`, `--parallelism 1`, `--max-retries 0`, `--task-timeout 6h`
    ├─ Max concurrent executions: `10` (up to `40 vCPUs` / `160 GiB RAM` regional quota if all 10 run at once)
    ├─ Browser workers per execution: up to `10` (`BHULEKH_JOB_WORKER_LIMIT=10`)

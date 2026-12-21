@@ -267,3 +267,58 @@ async def test_discover_first_no_recycle_and_isolated_error_pause(tmp_path):
         assert len(launched) == 2
     finally:
         await ctl.close()
+
+
+def _flaky_browser(commands, replies, gate):
+    """Fake browser: fails 'bad1' and 'bad2' consecutively, succeeds on everything else, supports reset_page."""
+    gate.wait()
+    while True:
+        ident, op, payload = commands.get()
+        if op == 'close':
+            replies.put((ident, True, None)); return
+        if op in ('start', 'reset_page'):
+            replies.put((ident, True, True))
+        elif op == 'fetch':
+            khata = payload['khata']
+            if khata in ('bad1', 'bad2', 'bad3'):
+                replies.put((ident, False, f'PortalError: synthetic error on {khata}'))
+            else:
+                replies.put((ident, True, {'tenant': 'Test', 'plots': [['1', 'K', '', '1', '0']], 'request_value': khata}))
+        else:
+            replies.put((ident, False, f'Unknown op: {op}'))
+
+
+@pytest.mark.asyncio
+async def test_first_error_resets_tab_second_restarts_browser_only_for_that_worker_and_async_save(tmp_path):
+    launched = []
+    def factory(target, *args):
+        client = ProcessClient(_flaky_browser if target is browser_child else target, *args)
+        if target is browser_child:
+            launched.append(client)
+        return client
+    ctl = PortableController(tmp_path, factory, lambda v, t: ['ok1', 'bad1', 'bad2', 'ok2', 'ok3'])
+    await ctl.open()
+    try:
+        cfg = PortableConfig(
+            workers=1,
+            recycle_after=0,
+            error_pause_seconds=0.0,
+            adaptive_backoff=False,
+            restart_browser_on_error=2,
+            restart_on_retry=False,
+            first_attempt_timeout=15.0,
+            async_save_queue=True,
+            discover_first=True,
+            discovery_headstart_seconds=6.0,
+        )
+        cfg.validate()
+        await ctl.start([make_village(0)], cfg)
+        await asyncio.wait_for(ctl.runner, 25)
+        lane = ctl.lanes['1']
+        assert ctl.dispatcher.metrics()['saved'] == 3
+        assert lane['tab_resets'] >= 1
+        assert lane['restarts'] >= 1
+        # Async save queue must drain and reconcile every record durably.
+        assert len(ctl.latest) == 3
+    finally:
+        await ctl.close()

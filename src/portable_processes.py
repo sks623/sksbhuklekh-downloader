@@ -65,6 +65,8 @@ def browser_child(commands, replies, gate):
         try:
             if operation == 'start':
                 loop.run_until_complete(browser.start()); result = True
+            elif operation == 'reset_page':
+                loop.run_until_complete(browser.reset_page()); result = True
             elif operation == 'fetch':
                 result = loop.run_until_complete(browser.scrape(payload['village'], payload['khata'], payload['timeout'],payload.get('request_value'),
                                                                payload.get('respect_retry_after',False)))
@@ -97,6 +99,110 @@ def browser_child(commands, replies, gate):
             replies.put((ident, True, result))
         except Exception as exc:
             replies.put((ident, False, f'{type(exc).__name__}: {exc}'))
+
+
+def shared_browser_child(commands, replies, gate):
+    """Host multiple isolated Playwright tabs concurrently in one Chromium process."""
+    gate.wait()
+    from playwright.async_api import async_playwright
+    from src.direct_browser import _abort_heavy_assets, _scrape_page
+
+    async def runner():
+        loop = asyncio.get_running_loop()
+        runtime = await async_playwright().start()
+        browser = await runtime.chromium.launch(
+            headless=True,
+            executable_path=os.environ.get('BHULEKH_CHROMIUM_EXECUTABLE') or None,
+            args=['--disable-blink-features=AutomationControlled'],
+        )
+        context = await browser.new_context(locale='en-IN', timezone_id='Asia/Kolkata')
+        await context.route('**/*', _abort_heavy_assets)
+        tabs = {}
+        tasks = set()
+
+        async def ensure_tab(tab_id):
+            page = tabs.get(tab_id)
+            if page is None or page.is_closed():
+                page = await context.new_page()
+                page.on('dialog', lambda d: d.dismiss())
+                tabs[tab_id] = page
+            return page
+
+        async def handle(ident, operation, payload):
+            try:
+                if operation == 'start':
+                    result = True
+                elif operation == 'open_tab':
+                    await ensure_tab(payload['tab_id'])
+                    result = True
+                elif operation == 'reset_tab':
+                    tid = payload['tab_id']
+                    old = tabs.pop(tid, None)
+                    if old and not old.is_closed():
+                        try:
+                            await old.close()
+                        except Exception:
+                            pass
+                    await ensure_tab(tid)
+                    result = True
+                elif operation == 'close_tab':
+                    old = tabs.pop(payload['tab_id'], None)
+                    if old and not old.is_closed():
+                        try:
+                            await old.close()
+                        except Exception:
+                            pass
+                    result = True
+                elif operation == 'fetch_tab':
+                    page = await ensure_tab(payload['tab_id'])
+                    result = await _scrape_page(
+                        page,
+                        payload['village'],
+                        payload['khata'],
+                        payload['timeout'],
+                        payload.get('request_value'),
+                        payload.get('respect_retry_after', False),
+                    )
+                else:
+                    raise ValueError(f'Unknown shared browser operation: {operation}')
+                replies.put((ident, True, result))
+            except Exception as exc:
+                replies.put((ident, False, f'{type(exc).__name__}: {exc}'))
+
+        try:
+            while True:
+                ident, operation, payload = await loop.run_in_executor(None, commands.get)
+                if operation == 'close':
+                    for task in list(tasks):
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    replies.put((ident, True, None))
+                    return
+                task = asyncio.create_task(handle(ident, operation, payload))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+        finally:
+            for p in list(tabs.values()):
+                try:
+                    if not p.is_closed():
+                        await p.close()
+                except Exception:
+                    pass
+            try:
+                await context.close()
+            except Exception:
+                pass
+            try:
+                await browser.close()
+            except Exception:
+                pass
+            try:
+                await runtime.stop()
+            except Exception:
+                pass
+
+    asyncio.run(runner())
 
 
 def discovery_child(commands, replies, gate):
