@@ -83,3 +83,28 @@ async def test_cancelled_cloud_request_does_not_open_the_scraper(tmp_path):
         pytest.fail("stopped request must not scrape")
 
     assert await scrape_request(Coordinator(stop=True), job(), tmp_path, "my-bucket", Notifier(), scrape) == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_cloud_runner_supports_google_drive_per_village_prefix(tmp_path, monkeypatch):
+    coordinator = Coordinator()
+    notifier = Notifier()
+    monkeypatch.setenv("BHULEKH_JOB_WORKER_LIMIT", "5")
+    seen = []
+
+    async def scrape(key, *, data_root, workers, send_exports, **_):
+        import os
+        seen.append(os.environ["GDRIVE_REMOTE_BASE"])
+        data_root.mkdir(parents=True)
+        path = data_root / (key.replace("/", "-") + ".xlsx")
+        path.write_bytes(b"fixture")
+        return {"status": "completed", "export": {"files": [{"path": str(path), "name": path.name}]}}
+
+    result = await scrape_request(
+        coordinator, job(), tmp_path, "gdrive:BhulekhPortable/portable_data", notifier, scrape
+    )
+    assert result == "completed"
+    assert seen == [
+        "gdrive:BhulekhPortable/portable_data/villages/6/3/502",
+        "gdrive:BhulekhPortable/portable_data/villages/6/3/503",
+    ]

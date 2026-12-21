@@ -73,6 +73,17 @@ class VillageControl:
         return await self.coordinator.call(action, village=self.village, **fields)
 
 
+def configure_storage():
+    """Prefer dedicated Google Drive rclone config when provided; otherwise use GCS."""
+    drive_base = os.environ.get("BHULEKH_DRIVE_REMOTE_BASE", "").strip().rstrip("/")
+    if os.environ.get("GDRIVE_RCLONE_CONF", "").strip() and drive_base:
+        os.environ.pop("RCLONE_CONFIG", None)
+        return drive_base
+    bucket = os.environ["BHULEKH_GCS_BUCKET"]
+    configure_bucket(bucket)
+    return f"cloud-storage:{bucket}/bhulekh"
+
+
 def configure_bucket(bucket):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,220}[a-z0-9]", bucket):
         raise ValueError("BHULEKH_GCS_BUCKET must be a bucket name")
@@ -140,9 +151,12 @@ def format_usage_summary(started_wall, started_cpu):
     return metrics, line
 
 
-async def scrape_request(coordinator, job, root, bucket, notifier, scrape=run_cloud_scrape):
+async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=run_cloud_scrape):
     started_wall = time.monotonic()
     started_cpu = read_cpu_seconds()
+    if "://" not in remote_root and ":" not in remote_root:
+        remote_root = f"cloud-storage:{remote_root}/bhulekh"
+    remote_root = remote_root.rstrip("/")
     inputs = job["inputs"]
     message_id = inputs["status_message_id"]
     villages = job["villages"]
@@ -183,7 +197,7 @@ async def scrape_request(coordinator, job, root, bucket, notifier, scrape=run_cl
         try:
             # Each invocation is sequential within this process. No second execution can write
             # to this village's prefix while the coordinator lease is held.
-            os.environ["GDRIVE_REMOTE_BASE"] = f"cloud-storage:{bucket}/bhulekh/villages/{key}"
+            os.environ["GDRIVE_REMOTE_BASE"] = f"{remote_root}/villages/{key}"
             result = await scrape(
                 key, workers=workers, data_root=Path(root) / key, resume_session=resume,
                 retry_unresolved=retry, control=VillageControl(coordinator, key),
@@ -263,10 +277,9 @@ async def run():
         if claim["stop"]:
             status = "stopped"
         else:
-            bucket = os.environ["BHULEKH_GCS_BUCKET"]
-            configure_bucket(bucket)
+            remote_root = configure_storage()
             with tempfile.TemporaryDirectory(prefix="bhulekh-cloud-run-") as root:
-                status = await scrape_request(coordinator, job, root, bucket, notifier)
+                status = await scrape_request(coordinator, job, root, remote_root, notifier)
     finally:
         await coordinator.call("finish", status=status)
         if status in ("paused", "stopped", "failed"):
