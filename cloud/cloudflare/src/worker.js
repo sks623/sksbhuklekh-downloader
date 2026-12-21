@@ -562,7 +562,7 @@ async function handleMessage(env, msg) {
   }
 
   const text = (msg.text || '').trim();
-  if (text.toUpperCase() === 'SKS' || text === '/start' || text === '/districts') {
+  if (text.toUpperCase() === 'SKS') {
     const state = await loadState(env, chatId);
     state.district = null;
     state.tahasil = null;
@@ -570,7 +570,8 @@ async function handleMessage(env, msg) {
     state.awaitingSearchFor = null;
     state.page = 0;
     await saveState(env, chatId, state);
-    await renderCurrentView(env, chatId, null, state, true);
+    // Only "SKS" opens the menu; ignore /start and other stray text outside village search.
+  return;
     return;
   }
 
@@ -602,11 +603,13 @@ async function handleMessage(env, msg) {
     state.awaitingSearchFor = null;
     state.page = 0;
     await saveState(env, chatId, state);
-    await renderCurrentView(env, chatId, null, state, true);
+    // Only "SKS" opens the menu; ignore /start and other stray text outside village search.
+  return;
     return;
   }
 
-  await renderCurrentView(env, chatId, null, state, true);
+  // Only "SKS" opens the menu; ignore /start and other stray text outside village search.
+  return;
 }
 
 async function handleInlineQuery(env, inlineQuery) {
