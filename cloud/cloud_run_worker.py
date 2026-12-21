@@ -25,7 +25,7 @@ from cloud.village_exports import VillageExports
 from src.catalog import Catalog
 from src.portable_controller import PortableConfig, PortableController
 from src.portable_processes import ProcessClient
-from src.presentation_exports import bundle_exports, join_workbooks, presentation_child
+from src.presentation_exports import bundle_exports, join_workbooks, prepare_exports
 
 
 GCS_CONFIG = "[cloud-storage]\ntype = google cloud storage\nenv_auth = true\nbucket_policy_only = true\nno_check_bucket = true\n"
@@ -295,7 +295,9 @@ async def _run_multi_village_session(
             )
             started = time.monotonic()
             next_poll = 0.0
+            next_progress_calc = 0.0
             discovery_reported = False
+            discovery_elapsed = None
             while True:
                 snap = controller.progress()
                 final_snapshot = snap
@@ -313,13 +315,16 @@ async def _run_multi_village_session(
                 metrics = snap.get("metrics") or {}
                 if not discovery_reported and not metrics.get("provisional") and metrics.get("villages_discovered", 0) + metrics.get("villages_unresolved", 0) == len(stale_keys):
                     discovery_reported = True
+                    discovery_elapsed = round(now_t - started, 2)
                     new_target_count = max(0, int(metrics.get("assigned", 0)) - int(metrics.get("reused", 0)))
                     await update_fn(
                         format_progress_text(snap, len(stale_keys), now_t - started, "per_village")
                         + f"\nAll {workers} workers splitting {new_target_count:,} khatas evenly.",
                         True, subscribers,
                     )
-                else:
+                    next_progress_calc = now_t + 4
+                elif now_t >= next_progress_calc:
+                    next_progress_calc = now_t + 4
                     snap["metrics"]["villages_complete"] = len(completed_villages(getattr(controller, "session", None)))
                     await update_fn(
                         format_progress_text(snap, len(stale_keys), now_t - started, "per_village"),
@@ -328,9 +333,31 @@ async def _run_multi_village_session(
                 if status in TERMINAL_STATUSES and not settling:
                     break
                 await asyncio.sleep(0.5)
+            scrape_elapsed = round(time.monotonic() - started, 2)
 
             session_state = await controller.writer.call("load", session_id, timeout=60)
             final_status = final_snapshot["session"]["status"]
+            wt = session_state.get("worker_timings") or {}
+            print(json.dumps({
+                "event": "cloud_run_worker_stats",
+                "workers_configured": workers,
+                "workers_active": len(wt),
+                "discovery_seconds": discovery_elapsed,
+                "scrape_wall_seconds": scrape_elapsed,
+                "villages": stale_keys,
+                "metrics": final_snapshot.get("metrics") or {},
+                "lanes": {
+                    k: {
+                        "saved": v.get("saved", 0),
+                        "restarts": v.get("restarts", 0),
+                        "error_pauses": v.get("error_pauses", 0),
+                        "pause_seconds": round(v.get("pause_seconds", 0.0), 1),
+                        "fetch_seconds": round(v.get("fetch_seconds", 0.0), 1),
+                        "save_seconds": round(v.get("save_seconds", 0.0), 1),
+                    }
+                    for k, v in sorted(wt.items(), key=lambda p: int(p[0]) if str(p[0]).isdigit() else str(p[0]))
+                },
+            }), flush=True)
             if final_status in ("stopped", "paused"):
                 # Save partial progress per village so nothing downloaded is lost.
                 for key in stale_keys:
@@ -353,6 +380,21 @@ async def _run_multi_village_session(
                 1 if m.get("unresolved", 0) and not m.get("villages_unresolved", 0) else 0
             )
 
+            # Save raw JSONL checkpoints to Drive FIRST so scraped data is never lost if Excel fails.
+            await update_fn("☁️ Bhulekh · Saving raw records to Drive…", True, subscribers)
+            save_sem = asyncio.Semaphore(4)
+
+            async def save_raw_village(key):
+                async with save_sem:
+                    v_info = session_state.get("villages", {}).get(key, {})
+                    if v_info.get("status") != "discovered":
+                        return
+                    await asyncio.to_thread(stores[key].save, session_id)
+
+            raw_save_start = time.monotonic()
+            await asyncio.gather(*(save_raw_village(k) for k in stale_keys), return_exceptions=True)
+            raw_save_seconds = round(time.monotonic() - raw_save_start, 2)
+
             # Reuse already-clean Drive workbooks when a village's records did not change.
             for key in sorted(completed_villages(session_state)):
                 if key in libraries and libraries[key].unchanged(key):
@@ -361,45 +403,46 @@ async def _run_multi_village_session(
                     except (OSError, RuntimeError, ValueError):
                         pass
 
-            # Step 3: Render clean per-village Excel files ONCE in parallel (skipping empty/unresolved).
+            # Step 3: Render clean per-village Excel files ONCE in parallel in the non-daemon parent process.
             await update_fn("📄 Bhulekh · Preparing clean Excel files…", True, subscribers)
-            child = ProcessClient(presentation_child, str(data_root))
-            try:
-                export_result = await child.call(
-                    "prepare",
-                    {
-                        "session": session_for_export,
-                        "latest": records,
-                        "mode": "per_village",
-                        "cached_files": cached_files,
-                        "bundle_single": False,
-                        "bundle": False,
-                        "skip_empty": True,
-                    },
-                    timeout=300,
-                )
-            finally:
-                child.kill()
+            export_start = time.monotonic()
+            export_result = await asyncio.to_thread(
+                prepare_exports,
+                str(data_root),
+                session_for_export,
+                records,
+                "per_village",
+                cached_files,
+                False,
+                False,
+                True,
+            )
+            export_seconds = round(time.monotonic() - export_start, 2)
             new_files = _filter_non_empty_artifacts(export_result.get("files") or [])
 
-            # Step 4: Save & publish each village to its isolated Drive prefix (bounded parallelism).
-            await update_fn("☁️ Bhulekh · Saving records & clean workbooks to Drive…", True, subscribers)
+            # Step 4: Publish each village's clean workbook to its isolated Drive prefix.
+            await update_fn("☁️ Bhulekh · Uploading clean workbooks to Drive…", True, subscribers)
             artifact_by_key = {a.get("village_key"): a for a in new_files if a.get("village_key")}
-            sem = asyncio.Semaphore(4)
+            pub_start = time.monotonic()
 
-            async def persist_village(key):
-                async with sem:
-                    ckpt = stores[key]
-                    lib = libraries[key]
+            async def publish_village(key):
+                async with save_sem:
                     v_info = session_state.get("villages", {}).get(key, {})
                     if v_info.get("status") != "discovered":
                         return
-                    await asyncio.to_thread(ckpt.save, session_id)
                     if key in artifact_by_key:
-                        await asyncio.to_thread(lib.publish, [artifact_by_key[key]], session_state, records)
+                        await asyncio.to_thread(libraries[key].publish, [artifact_by_key[key]], session_state, records)
                     await coordinator.call("checkpoint", village=key, session_id=session_id, status=final_status)
 
-            await asyncio.gather(*(persist_village(k) for k in stale_keys), return_exceptions=True)
+            await asyncio.gather(*(publish_village(k) for k in stale_keys), return_exceptions=True)
+            pub_seconds = round(time.monotonic() - pub_start, 2)
+            print(json.dumps({
+                "event": "cloud_run_post_scrape_timings",
+                "raw_save_seconds": raw_save_seconds,
+                "export_seconds": export_seconds,
+                "publish_seconds": pub_seconds,
+                "files_rendered": len(new_files),
+            }), flush=True)
         finally:
             await controller.close()
 

@@ -337,7 +337,7 @@ class PortableController:
     async def _lane(self,lane):
         browser = None; successes = 0; launch_failures = 0
         transient_failures = 0
-        self.lanes[lane] = {'phase':'waiting','saved':0,'restarts':0,'last_progress':now(),'current':None,'fetch_seconds':0.0,'save_seconds':0.0}
+        self.lanes[lane] = {'phase':'waiting','saved':0,'restarts':0,'error_pauses':0,'pause_seconds':0.0,'last_progress':now(),'current':None,'fetch_seconds':0.0,'save_seconds':0.0}
         while self.session['status']=='running':
             self.dispatcher.retry_ready()
             task = self.dispatcher.next(lane)
@@ -438,6 +438,8 @@ class PortableController:
                     else:
                         delay = 0.0
                     if delay > 0:
+                        row['error_pauses'] = row.get('error_pauses', 0) + 1
+                        row['pause_seconds'] = row.get('pause_seconds', 0.0) + delay
                         self.log(f'Worker {lane} pausing {delay:.0f}s after error; other workers continue', 'WARNING', lane)
                         end_pause = time.monotonic() + delay
                         while self.session['status'] == 'running' and time.monotonic() < end_pause:

@@ -146,3 +146,42 @@ async def test_cloud_runner_skips_empty_unresolved_workbook_and_broadcasts_to_su
     assert sorted(sent) == [("11", "6-3-503.xlsx"), ("22", "6-3-503.xlsx")]
     assert any(chat == "22" for chat, _, _ in edits)
     assert any("1 village(s) had unresolved work." in txt for _, _, txt in edits)
+
+
+@pytest.mark.asyncio
+async def test_prepare_exports_two_villages_safe_inside_daemon_process(tmp_path):
+    from src.portable_processes import ProcessClient
+    from src.portable_store import make_record, record_key
+    from src.presentation_exports import presentation_child
+
+    v1 = {"district_code": "6", "district_name": "Kalahandi", "tahasil_code": "3", "tahasil_name": "Bhawanipatna",
+          "village_code": "502", "village_name": "ଭବାନୀପାଟଣା ନଜୁଲ"}
+    v2 = {"district_code": "6", "district_name": "Kalahandi", "tahasil_code": "3", "tahasil_name": "Bhawanipatna",
+          "village_code": "503", "village_name": "ଅର୍କାବାହାଲି"}
+    r1 = make_record(v1, "1", {"plots": [["10", "K", "", "1", "0"]]}, "a" * 32)
+    r2 = make_record(v2, "1", {"plots": [["20", "K", "", "2", "0"]]}, "a" * 32)
+    session = {
+        "id": "a" * 32,
+        "villages": {
+            "6/3/502": {"village": v1, "status": "discovered", "count": 1},
+            "6/3/503": {"village": v2, "status": "discovered", "count": 1},
+        },
+        "tasks": {
+            record_key(v1, "1"): {"key": record_key(v1, "1"), "village": v1, "khata": "1", "status": "done", "attempts": 1},
+            record_key(v2, "1"): {"key": record_key(v2, "1"), "village": v2, "khata": "1", "status": "done", "attempts": 1},
+        },
+    }
+    latest = {r1["record_key"]: r1, r2["record_key"]: r2}
+    child = ProcessClient(presentation_child, str(tmp_path))
+    try:
+        res = await child.call(
+            "prepare",
+            {"session": session, "latest": latest, "mode": "per_village", "cached_files": {},
+             "bundle_single": False, "bundle": False, "skip_empty": True},
+            timeout=60,
+        )
+    finally:
+        child.kill()
+    assert len(res["files"]) == 2
+    assert all(f["rows"] == 1 for f in res["files"])
+    assert all(Path(f["path"]).is_file() for f in res["files"])

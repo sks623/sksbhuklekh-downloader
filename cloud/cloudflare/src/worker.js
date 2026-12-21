@@ -58,13 +58,38 @@ export function getTahasil(dCode, tCode) {
 export function searchVillagesInTahasil(dCode, tCode, query) {
   const dt = `${dCode}/${tCode}`;
   const list = catalog.villages[dt] || [];
-  const q = String(query || '').trim().toLocaleLowerCase();
-  if (!q) return list;
-  return list.filter(([vCode, odia, english]) =>
-    String(vCode).toLocaleLowerCase().includes(q) ||
-    String(odia).toLocaleLowerCase().includes(q) ||
-    String(english || '').toLocaleLowerCase().includes(q)
-  );
+  const terms = String(query || '')
+    .split(/[,;\n]+/)
+    .map(s => s.trim().toLocaleLowerCase())
+    .filter(Boolean);
+  if (!terms.length) return list;
+  const seen = new Set();
+  const hits = [];
+  for (const term of terms) {
+    const exact = [];
+    const partial = [];
+    for (const row of list) {
+      const [vCode, odia, english] = row;
+      const key = String(vCode);
+      if (seen.has(key)) continue;
+      const codeL = key.toLocaleLowerCase();
+      const odiaL = String(odia).toLocaleLowerCase();
+      const engL = String(english || '').toLocaleLowerCase();
+      if (codeL === term || odiaL === term || engL === term) {
+        exact.push(row);
+      } else if (codeL.includes(term) || odiaL.includes(term) || engL.includes(term)) {
+        partial.push(row);
+      }
+    }
+    for (const row of [...exact, ...partial]) {
+      const key = String(row[0]);
+      if (!seen.has(key)) {
+        seen.add(key);
+        hits.push(row);
+      }
+    }
+  }
+  return hits;
 }
 
 export function searchGlobalVillages(query, limit = 25) {
@@ -232,7 +257,16 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
   ]);
 
   if (searchQuery) {
-    rows.push([{ text: '✖️ Clear Search Filter', callback_data: `t:${dCode}:${tCode}:0` }]);
+    const searchActions = [];
+    if (filtered.length > 0) {
+      searchActions.push({
+        text: `✅ Select Matches (${filtered.length})`,
+        callback_data: `sm:${dCode}/${tCode}`,
+        style: 'success',
+      });
+    }
+    searchActions.push({ text: '✖️ Clear Search Filter', callback_data: `t:${dCode}:${tCode}:0` });
+    rows.push(searchActions);
   }
 
   const tahasilAllSelected = state.selected.includes(`TAHASIL:${dCode}/${tCode}`);
@@ -261,8 +295,9 @@ export function buildVillagesView(state, dCode, tCode, page = 0, searchQuery = '
 
   const dName = district ? formatPlaceLabel(district[0], district[1], district[2]) : dCode;
   const tName = tahasil ? formatPlaceLabel(tahasil[0], tahasil[1], tahasil[2]) : tCode;
+  const queryPreview = searchQuery.length > 60 ? `${searchQuery.slice(0, 57)}…` : searchQuery;
   const filterLine = searchQuery
-    ? `Search "${searchQuery}": ${filtered.length} match(es) out of ${allInTahasil.length}`
+    ? `Search "${queryPreview}": ${filtered.length} match(es) out of ${allInTahasil.length}`
     : `Villages: ${allInTahasil.length} total`;
 
   const text =
@@ -476,6 +511,17 @@ async function handleCallback(env, query) {
     } else {
       state.selected.push(vKey);
     }
+  } else if (data.startsWith('sm:')) {
+    const dt = data.slice(3);
+    const [dCode, tCode] = dt.split('/');
+    const tToken = `TAHASIL:${dt}`;
+    if (state.searchQuery && !state.selected.includes(tToken)) {
+      const matches = searchVillagesInTahasil(dCode, tCode, state.searchQuery);
+      for (const [vCode] of matches) {
+        const vKey = `${dt}/${vCode}`;
+        if (!state.selected.includes(vKey)) state.selected.push(vKey);
+      }
+    }
   } else if (data.startsWith('sa:')) {
     const dt = data.slice(3);
     const tToken = `TAHASIL:${dt}`;
@@ -509,7 +555,7 @@ async function handleCallback(env, query) {
     const tLabel = tahasil ? formatPlaceLabel(tahasil[0], tahasil[1], tahasil[2]) : dt;
     await tg(env, 'sendMessage', {
       chat_id: chatId,
-      text: `Send the village name (English or Odia) or village code to search in ${tLabel}:`,
+      text: `Send one or more village names (English or Odia) or codes, separated by commas, to search in ${tLabel}:\nExample: Medinipur, 503, Agadhupur`,
       reply_markup: { force_reply: true, selective: true },
     });
     return;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Jobs } from './jobs.js';
+import { searchVillagesInTahasil } from './worker.js';
 
 function fixture() {
   const records = new Map();
@@ -168,4 +169,13 @@ test('Telegram clears stale village selections and shows actionable buttons in t
 
   const unsigned = await worker.fetch(new Request('https://worker.local/webhook', { method: 'POST' }), env);
   assert.equal(unsigned.status, 401);
+});
+
+test('comma-separated village search returns deduplicated matches across terms and supports Select Matches', () => {
+  const hits = searchVillagesInTahasil('6', '3', '503, 502, 503, Medinipur');
+  const codes = hits.map(r => String(r[0]));
+  assert.equal(codes[0], '503');
+  assert.equal(codes[1], '502');
+  assert.equal(codes.filter(c => c === '503').length, 1);
+  assert.ok(codes.includes('160'));
 });

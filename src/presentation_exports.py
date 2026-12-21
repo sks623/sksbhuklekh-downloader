@@ -1,6 +1,7 @@
 """Extra export layouts outside capture/retry scheduling and original exports."""
 import concurrent.futures
 import copy
+import multiprocessing
 import os
 import re
 import shutil
@@ -103,13 +104,19 @@ def prepare_exports(root, session, latest, mode, cached_files=None, bundle_singl
         _, rows = _export_one_village(args)
         entry['rows'] = rows
     elif len(to_render) > 1:
-        max_workers = min(4, len(to_render), os.cpu_count() or 2)
-        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
-            for entry, (_, rows) in zip(
-                (e for e, _ in to_render),
-                pool.map(_export_one_village, (a for _, a in to_render)),
-            ):
+        if multiprocessing.current_process().daemon:
+            # Daemon subprocesses cannot spawn child workers; render sequentially safely.
+            for entry, args in to_render:
+                _, rows = _export_one_village(args)
                 entry['rows'] = rows
+        else:
+            max_workers = min(4, len(to_render), os.cpu_count() or 2)
+            with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
+                for entry, (_, rows) in zip(
+                    (e for e, _ in to_render),
+                    pool.map(_export_one_village, (a for _, a in to_render)),
+                ):
+                    entry['rows'] = rows
 
     if skip_empty:
         village_entries = [e for e in village_entries if int(e.get('rows', 0) or 0) > 0]
