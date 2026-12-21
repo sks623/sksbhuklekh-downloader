@@ -8,6 +8,8 @@ from cloud.checkpoints import digest
 from cloud.drive_sync import validate_session_id, validate_village_key
 from src.portable_store import date, village_key
 
+EXPORT_SCHEMA_VERSION = 2
+
 
 class VillageExports:
     def __init__(self, checkpoints):
@@ -32,9 +34,22 @@ class VillageExports:
         manifest = self.checkpoints.index.get(f"manifests/{key}/khatas.json")
         if not manifest or entry.get("manifest_digest") != manifest:
             return False
+        if int(entry.get("export_schema", 1) or 1) < EXPORT_SCHEMA_VERSION:
+            return False
+        if int(entry.get("rows", 0) or 0) <= 0:
+            return False
         now = now or datetime.now(timezone.utc)
-        checked, expires = date(entry.get("checked_at")), date(entry.get("next_expiry"))
-        return bool(checked and expires and checked <= now < min(checked + timedelta(days=10), expires))
+        checked = date(entry.get("checked_at"))
+        return bool(checked and checked <= now < checked + timedelta(days=10))
+
+    def classify_villages(self, keys, now=None):
+        fresh_keys, stale_keys = [], []
+        for key in keys:
+            if self.fresh(key, now=now):
+                fresh_keys.append(key)
+            else:
+                stale_keys.append(key)
+        return fresh_keys, stale_keys
 
     def workbook_url_path(self, key):
         return f"{self.remote}/{validate_village_key(key)}/Bhulekh.xlsx"
@@ -55,7 +70,13 @@ class VillageExports:
     def unchanged(self, key):
         entry = self.entries.get(key)
         records = self.record_digest(key)
-        return bool(records and entry and entry["record_digest"] == records)
+        return bool(
+            records
+            and entry
+            and entry["record_digest"] == records
+            and int(entry.get("export_schema", 1) or 1) >= EXPORT_SCHEMA_VERSION
+            and int(entry.get("rows", 0) or 0) > 0
+        )
 
     def cached_discovery(self):
         cached = {}
@@ -83,6 +104,8 @@ class VillageExports:
                 task["status"] not in ("done", "reused") for task in tasks
             ):
                 continue
+            if int(artifact.get("rows", 0) or 0) <= 0:
+                continue
             manifest_path = f"manifests/{key}/khatas.json"
             manifest = json.loads((self.checkpoints.root / manifest_path).read_text(encoding="utf-8"))
             record_digest = self.record_digest(key)
@@ -102,6 +125,7 @@ class VillageExports:
                 "khatas": len(tasks),
                 "rows": artifact["rows"],
                 "name": artifact["name"],
+                "export_schema": EXPORT_SCHEMA_VERSION,
             }
         if updated != self.entries:
             with tempfile.TemporaryDirectory() as tmp:

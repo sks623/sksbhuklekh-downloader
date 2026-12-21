@@ -96,9 +96,10 @@ def _run_rclone_copy(source, dest, include_lines, config_path, runner=subprocess
             "--filter-from",
             str(inc_path),
             "--transfers",
-            "8",
+            "16",
             "--checkers",
-            "8",
+            "16",
+            "--fast-list",
             "--create-empty-src-dirs=false",
         ]
         return runner(cmd, check=False, capture_output=True, text=True, timeout=300)

@@ -86,7 +86,9 @@ def browser_child(commands, replies, gate):
                     return {'screenshot':payload['path']}
                 result=loop.run_until_complete(capture())
             elif operation == 'discover':
-                result = loop.run_until_complete(dropdown_discovery(payload))
+                timeout_ms = int(payload.get('timeout_ms', 60000)) if isinstance(payload, dict) and 'village' in payload else 60000
+                village = payload['village'] if isinstance(payload, dict) and 'village' in payload else payload
+                result = loop.run_until_complete(dropdown_discovery(village, timeout_ms=timeout_ms))
             elif operation == 'close':
                 loop.run_until_complete(browser.close())
                 replies.put((ident, True, None)); break
@@ -121,7 +123,8 @@ def writer_child(commands, replies, gate, root):
         acknowledgements = [ident]
         try:
             if operation == 'open':
-                store = JsonStore(root)
+                snapshot_interval = int(os.environ.get('BHULEKH_SNAPSHOT_INTERVAL', '100'))
+                store = JsonStore(root, snapshot_interval=snapshot_interval)
                 result = {'latest': store.latest, 'sessions': store.sessions()}
             elif operation == 'save':
                 records = list(payload)

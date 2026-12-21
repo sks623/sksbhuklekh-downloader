@@ -2,10 +2,12 @@
 import argparse
 import asyncio
 import copy
+import http.client
 import json
 import mimetypes
 import multiprocessing
 import os
+import ssl
 import time
 import tempfile
 import sys
@@ -157,37 +159,49 @@ class TelegramNotifier:
             return False
         boundary = f"----BhulekhBoundary{uuid.uuid4().hex}"
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        parts = []
+        head_parts = []
         for name, value in (("chat_id", self.chat_id), ("caption", caption[:1024])):
-            parts.append(
+            head_parts.append(
                 f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
             )
-        file_header = (
+        head_parts.append((
             f"--{boundary}\r\n"
             f"Content-Disposition: form-data; name=\"document\"; filename=\"{path.name}\"\r\n"
             f"Content-Type: {mime}\r\n\r\n"
-        ).encode("utf-8")
-        file_bytes = path.read_bytes()
-        footer = f"\r\n--{boundary}--\r\n".encode("utf-8")
-        body = b"".join(parts) + file_header + file_bytes + footer
-        url = f"https://api.telegram.org/bot{self.token}/sendDocument"
-        req = Request(
-            url,
-            data=body,
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
+        ).encode("utf-8"))
+        prefix = b"".join(head_parts)
+        suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        file_size = path.stat().st_size
+        content_length = len(prefix) + file_size + len(suffix)
+        conn = None
         try:
-            with urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return bool(data.get("ok"))
-        except HTTPError as exc:
-            self._rate_limit(exc.code, exc.read().decode("utf-8", errors="replace"))
-            print(f"[Telegram sendDocument HTTP {exc.code}]", flush=True)
-            return False
-        except (URLError, OSError, ValueError) as exc:
+            conn = http.client.HTTPSConnection("api.telegram.org", timeout=120, context=ssl.create_default_context())
+            conn.putrequest("POST", f"/bot{self.token}/sendDocument")
+            conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            conn.putheader("Content-Length", str(content_length))
+            conn.endheaders()
+            conn.send(prefix)
+            with path.open("rb") as handle:
+                while chunk := handle.read(256 * 1024):
+                    conn.send(chunk)
+            conn.send(suffix)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status >= 400:
+                self._rate_limit(resp.status, raw)
+                print(f"[Telegram sendDocument HTTP {resp.status}]", flush=True)
+                return False
+            data = json.loads(raw)
+            return bool(data.get("ok"))
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             print(f"[Telegram sendDocument error] {exc}", flush=True)
             return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
 
 def format_progress_text(snapshot, total_villages, elapsed_seconds, export_mode):
@@ -342,6 +356,7 @@ async def run_cloud_scrape(
     send_exports=True,
 ):
     timings = timings or PhaseTimings()
+    os.environ.setdefault("BHULEKH_SNAPSHOT_INTERVAL", "1000")
     data_root = Path(data_root or (ROOT_DIR / "portable_data")).resolve()
     catalog = Catalog()
     expanded_keys = expand_village_keys(village_keys_raw, catalog=catalog)
@@ -403,8 +418,8 @@ async def run_cloud_scrape(
         try:
             with timings.measure("Drive inventory and restore"):
                 await asyncio.to_thread(library.load)
-                if (not resume_session and not retry_unresolved and export_mode == "per_village"
-                        and all(library.fresh(key) for key in expanded_keys)):
+                fresh_keys, stale_keys = library.classify_villages(expanded_keys)
+                if (not resume_session and not retry_unresolved and not stale_keys):
                     cache_folder = data_root / "cached-downloads"
                     try:
                         cached_artifacts = [await asyncio.to_thread(library.fetch, key, cache_folder)
@@ -424,7 +439,13 @@ async def run_cloud_scrape(
     if cached_artifacts is not None:
         await notify("Sending saved village files from Drive…")
         export_result = {"files": cached_artifacts}
-        if len(cached_artifacts) > 1:
+        if export_mode == "combined" and len(cached_artifacts) > 1:
+            from src.presentation_exports import join_workbooks
+            combined = data_root / "cached-downloads" / "All_villages.xlsx"
+            with timings.measure("Combined workbook join"):
+                rows = await asyncio.to_thread(join_workbooks, cached_artifacts, combined)
+            export_result = {"files": [{"path": str(combined), "name": combined.name, "rows": rows}]}
+        elif len(cached_artifacts) > 1:
             with timings.measure("ZIP generation"):
                 export_result["bundle"] = await asyncio.to_thread(
                     bundle_exports, data_root / "cached-downloads", cached_artifacts,
@@ -495,7 +516,19 @@ async def run_cloud_scrape(
             notifier.controls = (("files", "Get files"), ("new", "New session")) if files_request else recovery_controls(resume_session)
             await notify("Stopped before scraping started.")
             return {"status": "stopped"}
-        config = PortableConfig(workers=workers, experimental_workers=int(experimental_workers))
+        config = PortableConfig(
+            workers=workers,
+            experimental_workers=int(experimental_workers),
+            xml_timeout=60,
+            fallback_timeout=180,
+            recycle_after=0,
+            error_pause_seconds=30.0,
+            discovery_lanes=10,
+            discover_first=True,
+            reuse_saved_forever=True,
+            batch_persist_seconds=1.0,
+            batch_persist_tasks=25,
+        )
         session_id = (await controller.resume(resume_session, retry_unresolved=retry_unresolved)
                       if resume_session else await controller.start(selected_villages, config))
         await notify("Discovering khatas on Bhulekh…")
@@ -626,7 +659,8 @@ async def run_cloud_scrape(
             try:
                 return await child.call(
                     "prepare", {"session": session_for_export, "latest": records, "mode": mode,
-                                "cached_files": cached_files, "bundle_single": False, "bundle": False},
+                                "cached_files": cached_files, "bundle_single": False, "bundle": False,
+                                "skip_empty": True},
                     timeout=300,
                 )
             finally:
@@ -635,10 +669,7 @@ async def run_cloud_scrape(
         await notify("Preparing Excel files…")
         with timings.measure("Excel generation and reuse"):
             export_result = await render(export_mode)
-            if export_mode == "per_village":
-                village_artifacts = export_result["files"]
-            elif library and export_runner is None:
-                village_artifacts = (await render("per_village"))["files"]
+            village_artifacts = export_result.get("village_files") or export_result.get("files") or []
         if export_mode == "per_village" and len(export_result["files"]) > 1 and not export_result.get("bundle"):
             await notify("Preparing the ZIP…")
             with timings.measure("ZIP generation"):

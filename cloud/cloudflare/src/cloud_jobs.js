@@ -70,13 +70,25 @@ export class CloudJobs {
       const villages = expandSelection(selection.villages);
       if (!villages.length) return { error: 'Select at least one valid village.' };
       if (villages.length > MAX_VILLAGES) return { error: `Select up to ${MAX_VILLAGES} villages per download.` };
-      const result = await this.enqueue(tx, { id: cmd.id, owner: cmd.owner, inputs: cmd.inputs, villages, generation: 0, checkpoints: {} });
+      const attached = await this.attachToActiveJob(tx, cmd, villages);
+      if (attached) {
+        await tx.put(selectionKey, { villages: [], revision: selection.revision + 1 });
+        return attached;
+      }
+      const result = await this.enqueue(tx, { id: cmd.id, owner: cmd.owner, inputs: cmd.inputs, villages, generation: 0, checkpoints: {}, subscribers: [] });
       if (result.ok) await tx.put(selectionKey, { villages: [], revision: selection.revision + 1 });
       return result;
     }
     if (!job) return { error: 'Download session not found.' };
     if (cmd.runner) return this.runnerCommand(tx, job, cmd);
+    const isSubscriber = Array.isArray(job.subscribers) && job.subscribers.some(s => s.owner === cmd.owner && s.chat_id === cmd.chat);
     if (job.owner !== cmd.owner || job.inputs.chat_id !== cmd.chat) {
+      if (isSubscriber && cmd.action === 'stop') {
+        job.subscribers = job.subscribers.filter(s => !(s.owner === cmd.owner && s.chat_id === cmd.chat));
+        await tx.put(key, job);
+        if (await tx.get(`owner:${cmd.owner}`) === job.id) await tx.delete(`owner:${cmd.owner}`);
+        return { ok: true, unsubscribed: true };
+      }
       return { error: 'This download belongs to another operator.' };
     }
 
@@ -114,11 +126,43 @@ export class CloudJobs {
     return this.enqueue(tx, job, cmd.action);
   }
 
+  async attachToActiveJob(tx, cmd, villages) {
+    const active = await tx.get('active') || [];
+    const targetSet = new Set(villages);
+    for (const activeId of active) {
+      const existing = await tx.get(`job:${activeId}`);
+      if (!existing || !['starting', 'running'].includes(existing.status) || existing.stop) continue;
+      if (existing.inputs?.export_mode !== cmd.inputs?.export_mode) continue;
+      if (existing.villages.length !== targetSet.size || !existing.villages.every(v => targetSet.has(v))) continue;
+      const subscribers = Array.isArray(existing.subscribers) ? existing.subscribers : [];
+      if (!subscribers.some(s => s.chat_id === cmd.inputs.chat_id)) {
+        subscribers.push({
+          owner: cmd.owner,
+          chat_id: cmd.inputs.chat_id,
+          status_message_id: cmd.inputs.status_message_id,
+          joined_at: Date.now(),
+        });
+      }
+      existing.subscribers = subscribers;
+      await tx.put(`job:${activeId}`, existing);
+      await tx.put(`owner:${cmd.owner}`, activeId);
+      return {
+        ok: true,
+        attached: true,
+        job_id: activeId,
+        generation: existing.generation,
+        message: 'Downloading is in progress. You will receive the file as soon as it finishes.',
+      };
+    }
+    return null;
+  }
+
   async enqueue(tx, job, action = 'start') {
     const queue = await tx.get('queue') || [];
     if (queue.length >= MAX_QUEUED_REQUESTS) return { error: 'The queue is full. Your village selection is saved.' };
     const next = { ...job, action, generation: job.generation + 1, status: 'queued',
-      stop: false, execution: null, lease: null, startedAt: null, attempts: 0 };
+      stop: false, execution: null, lease: null, leases: [], startedAt: null, attempts: 0,
+      subscribers: Array.isArray(job.subscribers) ? job.subscribers : [] };
     await tx.put(`job:${job.id}`, next);
     await tx.put(`owner:${job.owner}`, job.id);
     await tx.put('queue', [...queue, job.id]);
@@ -126,13 +170,14 @@ export class CloudJobs {
   }
 
   async runnerCommand(tx, job, cmd) {
+    const leases = Array.isArray(job.leases) ? job.leases : (job.lease ? [job.lease] : []);
     if (job.generation !== cmd.generation ||
         !/^[a-z][a-z0-9-]{0,62}$/.test(cmd.execution || '') ||
         (job.execution && job.execution !== cmd.execution)) {
       return { error: 'This execution no longer owns the download.' };
     }
     if (!['starting', 'running'].includes(job.status)) {
-      if (cmd.action === 'finish' && job.execution === cmd.execution && !job.lease) return { ok: true };
+      if (cmd.action === 'finish' && job.execution === cmd.execution && !leases.length) return { ok: true };
       return { error: 'This execution no longer owns the download.' };
     }
     const key = `job:${job.id}`;
@@ -140,10 +185,10 @@ export class CloudJobs {
       job.execution = cmd.execution;
       job.status = 'running';
       await tx.put(key, job);
-      return { ok: true, stop: job.stop, job };
+      return { ok: true, stop: job.stop, job, subscribers: job.subscribers || [] };
     }
     if (!job.execution) return { error: 'Execution must claim the download first.' };
-    if (cmd.action === 'poll') return { ok: true, stop: job.stop };
+    if (cmd.action === 'poll') return { ok: true, stop: job.stop, subscribers: job.subscribers || [] };
     if (cmd.action === 'finish') {
       if (!['completed', 'completed_with_unresolved', 'paused', 'stopped', 'failed'].includes(cmd.status)) {
         return { error: 'Invalid job status.' };
@@ -154,38 +199,46 @@ export class CloudJobs {
     if (!job.villages.includes(cmd.village)) return { error: 'Village does not belong to this download.' };
     const lock = `village:${cmd.village}`;
     if (cmd.action === 'acquire') {
-      if (job.stop) return { stop: true };
+      if (job.stop) return { stop: true, subscribers: job.subscribers || [] };
       const holder = await tx.get(lock);
-      if (job.lease && job.lease !== cmd.village) return { error: 'Release the current village before acquiring another.' };
-      if (holder && holder !== job.id) return { acquired: false };
+      if (holder && holder !== job.id) return { acquired: false, subscribers: job.subscribers || [] };
       await tx.put(lock, job.id);
-      job.lease = cmd.village;
+      if (!leases.includes(cmd.village)) leases.push(cmd.village);
+      job.leases = leases;
+      job.lease = leases[0] || null;
       await tx.put(key, job);
-      return { acquired: true, checkpoint: job.checkpoints[cmd.village] || null };
+      return { acquired: true, checkpoint: job.checkpoints[cmd.village] || null, subscribers: job.subscribers || [] };
     }
-    if (cmd.action === 'release' && !job.lease) return { ok: true, stop: job.stop };
-    if (job.lease !== cmd.village || await tx.get(lock) !== job.id) return { error: 'Execution does not hold the village lock.' };
+    if (cmd.action === 'release' && !leases.includes(cmd.village)) return { ok: true, stop: job.stop };
+    if (!leases.includes(cmd.village) || await tx.get(lock) !== job.id) return { error: 'Execution does not hold the village lock.' };
     if (cmd.action === 'checkpoint') {
       if (!/^[a-f0-9]{32}$/.test(cmd.session_id)) return { error: 'Invalid checkpoint session.' };
       job.checkpoints[cmd.village] = { session: cmd.session_id, status: cmd.status };
     } else if (cmd.action === 'release') {
       await tx.delete(lock);
-      job.lease = null;
+      job.leases = leases.filter(v => v !== cmd.village);
+      job.lease = job.leases[0] || null;
     } else {
       return { error: 'Unknown Cloud Run action.' };
     }
     await tx.put(key, job);
-    return { ok: true, stop: job.stop };
+    return { ok: true, stop: job.stop, subscribers: job.subscribers || [] };
   }
 
   async finish(tx, job, status) {
     const active = await tx.get('active') || [];
     const queue = await tx.get('queue') || [];
-    if (job.lease && await tx.get(`village:${job.lease}`) === job.id) await tx.delete(`village:${job.lease}`);
+    const leases = Array.isArray(job.leases) ? job.leases : (job.lease ? [job.lease] : []);
+    for (const v of leases) {
+      if (await tx.get(`village:${v}`) === job.id) await tx.delete(`village:${v}`);
+    }
     if (await tx.get(`owner:${job.owner}`) === job.id) await tx.delete(`owner:${job.owner}`);
+    for (const sub of job.subscribers || []) {
+      if (await tx.get(`owner:${sub.owner}`) === job.id) await tx.delete(`owner:${sub.owner}`);
+    }
     await tx.put('active', active.filter(id => id !== job.id));
     await tx.put('queue', queue.filter(id => id !== job.id));
-    await tx.put(`job:${job.id}`, { ...job, status, lease: null });
+    await tx.put(`job:${job.id}`, { ...job, status, lease: null, leases: [] });
   }
 
   async reserve(tx) {

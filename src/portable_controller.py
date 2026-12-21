@@ -26,15 +26,21 @@ def serialized_control(operation):
 @dataclass
 class PortableConfig:
     workers: int = 7
-    xml_timeout: float = 15
+    xml_timeout: float = 60
     launch_timeout: float = 20
     record_timeout: float = 30
-    fallback_timeout: float = 90
+    fallback_timeout: float = 180
     close_timeout: float = 5
     writer_timeout: float = 10
-    recycle_after: int = 100
+    recycle_after: int = 0
     health_backoff: float = 15
     health_timeout: float = 15
+    error_pause_seconds: float = 30.0
+    discovery_lanes: int = 10
+    discover_first: bool = False
+    reuse_saved_forever: bool = False
+    batch_persist_seconds: float = 0.0
+    batch_persist_tasks: int = 1
 
     experimental_workers: int = 0
 
@@ -44,10 +50,22 @@ class PortableConfig:
         limit = 20 if self.experimental_workers else 15
         if type(self.workers) is not int or not 1 <= self.workers <= limit:
             raise ValueError(f'Worker count must be an integer between 1 and {limit}')
-        deadlines = {key: value for key, value in asdict(self).items()
-                     if key not in ('experimental_workers', 'workers')}
+        if type(self.recycle_after) is not int or self.recycle_after < 0:
+            raise ValueError('Recycle count must be a non-negative integer (0 disables recycling)')
+        if not math.isfinite(self.error_pause_seconds) or self.error_pause_seconds < 0:
+            raise ValueError('Error pause must be finite and non-negative')
+        if type(self.discovery_lanes) is not int or not 1 <= self.discovery_lanes <= 20:
+            raise ValueError('Discovery lanes must be an integer between 1 and 20')
+        if not math.isfinite(self.batch_persist_seconds) or self.batch_persist_seconds < 0:
+            raise ValueError('Batch persist interval must be finite and non-negative')
+        if type(self.batch_persist_tasks) is not int or self.batch_persist_tasks < 1:
+            raise ValueError('Batch persist task count must be at least 1')
+        non_deadline = {'experimental_workers', 'workers', 'recycle_after', 'error_pause_seconds',
+                        'discovery_lanes', 'discover_first', 'reuse_saved_forever',
+                        'batch_persist_seconds', 'batch_persist_tasks'}
+        deadlines = {key: value for key, value in asdict(self).items() if key not in non_deadline}
         if any(not math.isfinite(value) or value <= 0 for value in deadlines.values()):
-            raise ValueError('Deadlines and recycle count must be finite and positive')
+            raise ValueError('Deadlines must be finite and positive')
 
 
 class PortableController:
@@ -68,6 +86,8 @@ class PortableController:
         self.error = ''
         self.borrowers = 0
         self.previous_checkpoint = None
+        self.last_persist = 0.0
+        self.pending_persist = 0
         self.render_default_export = True
         self.cached_discovery = {}
         self.prepare_browser = None
@@ -103,6 +123,8 @@ class PortableController:
                           'allocation_changes':{lane:allocation_patch(previous.get('allocations',{}).get(lane,[]),queue) for lane,queue in self.session['allocations'].items() if previous.get('allocations',{}).get(lane)!=queue}}
             try:
                 await self.writer.call(operation, snapshot, timeout=self.session['config']['writer_timeout'])
+                self.last_persist = time.monotonic()
+                self.pending_persist = 0
                 if operation=='checkpoint':self.previous_checkpoint=snapshot
                 else:
                     previous.update(snapshot['changes']);previous['tasks'].update(snapshot['tasks'])
@@ -112,6 +134,14 @@ class PortableController:
                 self.error = self.session['reason']
                 self.writer.kill()
                 raise
+
+    async def maybe_persist(self, force=False):
+        cfg = self.session['config']
+        interval = float(cfg.get('batch_persist_seconds', 0.0) or 0.0)
+        threshold = max(1, int(cfg.get('batch_persist_tasks', 1) or 1))
+        self.pending_persist += 1
+        if force or interval <= 0 or self.pending_persist >= threshold or (time.monotonic() - self.last_persist) >= interval:
+            await self.persist()
 
     @serialized_control
     async def start(self, villages, config=None):
@@ -234,18 +264,24 @@ class PortableController:
                         await self.persist()
                         continue
                     khatas, error = None, ''
-                    for _ in range(2):
+                    for attempt in range(3):
+                        started_xml = time.monotonic()
                         try:
                             # stdlib request has a socket deadline; outer deadline also bounds coordinator waiting.
-                            khatas = await service.call('xml',{'village':village,'timeout':self.session['config']['xml_timeout']},timeout=self.session['config']['xml_timeout']) if service else await asyncio.wait_for(asyncio.to_thread(self.discover,village,self.session['config']['xml_timeout']),self.session['config']['xml_timeout']+1)
-                            if khatas: break
+                            xml_timeout = self.session['config']['xml_timeout']
+                            khatas = await service.call('xml',{'village':village,'timeout':xml_timeout},timeout=xml_timeout+2) if service else await asyncio.wait_for(asyncio.to_thread(self.discover,village,xml_timeout),xml_timeout+2)
+                            if khatas:
+                                self.log(f"XML discovered {village['village_name']} ({key}): {len(khatas)} khatas in {time.monotonic()-started_xml:.1f}s")
+                                break
                             error = 'Unexpected empty XML list'
                         except Exception as exc:
-                            error=str(exc)
+                            error=f"{exc} ({time.monotonic()-started_xml:.1f}s)"
                             if service:
                                 service.kill()
                                 service=self.factory(discovery_child)
                         if self.session['status']!='running': return
+                        if attempt < 2:
+                            await asyncio.sleep(1 if attempt == 0 else 3)
                     original_khatas=khatas
                     needs_mapping=False
                     if khatas:
@@ -265,7 +301,8 @@ class PortableController:
                         try:
                             client = self.factory(browser_child)
                             try:
-                                khatas = await client.call('discover',village,timeout=self.session['config']['fallback_timeout'])
+                                k_timeout_ms = int(min(self.session['config']['xml_timeout'], 60) * 1000)
+                                khatas = await client.call('discover', {'village': village, 'timeout_ms': max(60000, k_timeout_ms)}, timeout=self.session['config']['fallback_timeout'])
                                 if original_khatas and {k['text'].strip() for k in khatas}!={k.strip() for k in original_khatas}:
                                     raise ValueError('API and dropdown khata lists differ; rediscovery required')
                             except Exception as exc:
@@ -283,12 +320,19 @@ class PortableController:
                     await self.persist()
             finally:
                 if service: service.kill()
-        await asyncio.gather(discover_lane(),discover_lane())
+        lane_count = max(1, min(queue.qsize() or 1, int(self.session['config'].get('discovery_lanes', 10))))
+        if self.discover is not fetch_khatas:
+            lane_count = min(lane_count, 2)
+        await asyncio.gather(*(discover_lane() for _ in range(lane_count)))
         self.dispatcher.finish_discovery()
 
     def _fresh(self,key):
         item = self.latest.get(key)
-        return bool(item and item.get('identity_verified',False) and date(item.get('expires_at')) and date(self.session['assessment_at']) < date(item['expires_at']))
+        if not item or not item.get('identity_verified', False):
+            return False
+        if self.session['config'].get('reuse_saved_forever', False):
+            return True
+        return bool(date(item.get('expires_at')) and date(self.session['assessment_at']) < date(item['expires_at']))
 
     async def _lane(self,lane):
         browser = None; successes = 0; launch_failures = 0
@@ -306,14 +350,16 @@ class PortableController:
             dispatched = False
             try:
                 if self.clients.get(lane) is not browser: browser=None
-                if browser is None or successes >= self.session['config']['recycle_after'] or task['attempts'] > 0:
+                recycle_after = int(self.session['config'].get('recycle_after', 0) or 0)
+                if browser is None or (recycle_after > 0 and successes >= recycle_after) or task['attempts'] > 0:
                     if browser:
                         await self._discard(lane); row['restarts'] += 1
                     browser = await self._new_browser(lane); successes=0
                     launch_failures=0
                 token=uuid.uuid4().hex
                 task.update(token=token,attempts=task['attempts']+1,status='inflight',last_started=now())
-                await self.persist()  # Persist attempt/ownership before dispatch.
+                if float(self.session['config'].get('batch_persist_seconds', 0.0) or 0.0) <= 0:
+                    await self.persist()  # Persist attempt/ownership immediately when unbatched.
                 row.update(phase='fetching',last_progress=now())
                 dispatched=True
                 fetch_start=time.monotonic()
@@ -330,7 +376,7 @@ class PortableController:
                 task.update(status='done',error='',token=None)
                 successes += 1; row['saved'] += 1
                 row.update(last_progress=now(),phase='ready',current=None)
-                await self.persist()
+                await self.maybe_persist()
                 self.failures=[]
                 transient_failures = 0
             except asyncio.CancelledError:
@@ -377,16 +423,25 @@ class PortableController:
                 await self.persist()
                 message = str(exc)
                 throttled = message.startswith('PortalThrottle: ')
+                retry_after = int(message.split(': ', 1)[1]) if throttled else 0
+                error_pause = float(self.session['config'].get('error_pause_seconds', 0.0) or 0.0)
                 transient = (throttled or isinstance(exc, TimeoutError) or 'net::ERR_' in message or
                              message.startswith(('PortalError:', 'TimeoutError:', 'Subprocess')))
-                if (dispatched and transient and self.session['status'] == 'running' and
-                        self.session['config'].get('experimental_workers') and
-                        task['status'] in ('deferred', 'unresolved')):
-                    transient_failures += 1
-                    row['phase'] = 'backoff'
-                    retry_after = int(message.split(': ', 1)[1]) if throttled else 0
-                    delay = 60 if transient_failures == 1 else 120
-                    await asyncio.sleep(max(delay, retry_after))
+                if dispatched and self.session['status'] == 'running' and task['status'] in ('deferred', 'unresolved'):
+                    if self.session['config'].get('experimental_workers') and transient:
+                        transient_failures += 1
+                        row['phase'] = 'backoff'
+                        delay = max(60 if transient_failures == 1 else 120, retry_after, error_pause)
+                    elif error_pause > 0 or retry_after > 0:
+                        row['phase'] = 'backoff'
+                        delay = max(error_pause, retry_after)
+                    else:
+                        delay = 0.0
+                    if delay > 0:
+                        self.log(f'Worker {lane} pausing {delay:.0f}s after error; other workers continue', 'WARNING', lane)
+                        end_pause = time.monotonic() + delay
+                        while self.session['status'] == 'running' and time.monotonic() < end_pause:
+                            await asyncio.sleep(min(0.5, end_pause - time.monotonic()))
         await self._discard(lane)
         self.lanes[lane]['phase']='disabled' if lane in self.session.get('disabled_workers',[]) else 'finished'
 
@@ -426,9 +481,25 @@ class PortableController:
 
     async def _supervise(self):
         started=time.monotonic()
-        children=[asyncio.create_task(self._discover_villages())]
-        children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1,self.session['config']['workers']+1))
+        discover_first = bool(self.session['config'].get('discover_first', False))
+        children = []
         try:
+            if discover_first:
+                # Phase 1: discover all queued villages first using concurrent async XML lanes.
+                discovery_task = asyncio.create_task(self._discover_villages())
+                children.append(discovery_task)
+                while not discovery_task.done() and self.session['status'] == 'running':
+                    await asyncio.sleep(.1)
+                if discovery_task.done() and not discovery_task.cancelled() and discovery_task.exception():
+                    raise discovery_task.exception()
+                if self.session['status'] == 'running' and not self.dispatcher.terminal():
+                    # Phase 2: split N unstarted khatas evenly (N/workers) and launch all workers simultaneously.
+                    self.dispatcher.balance()
+                    await self.persist()
+                    children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1, self.session['config']['workers'] + 1))
+            else:
+                children.append(asyncio.create_task(self._discover_villages()))
+                children.extend(asyncio.create_task(self._lane(str(i))) for i in range(1,self.session['config']['workers']+1))
             while self.session['status']=='running':
                 for child in children:
                     if child.done() and not child.cancelled() and child.exception(): raise child.exception()

@@ -1,4 +1,4 @@
-"""Run one Telegram request in Cloud Run, holding only one village lock at a time."""
+"""Run one Telegram request in Cloud Run using a single multi-village session."""
 import asyncio
 import json
 import os
@@ -10,15 +10,28 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from openpyxl import Workbook, load_workbook
-
+from cloud.checkpoints import DriveCheckpoints
 from cloud.drive_sync import validate_village_key
-from cloud.run_scrape import TelegramNotifier, run_cloud_scrape, select_telegram_artifacts
-from src.presentation_exports import bundle_exports
+from cloud.run_scrape import (
+    PhaseTimings,
+    TelegramNotifier,
+    archived_export_state,
+    completed_villages,
+    format_progress_text,
+    run_cloud_scrape,
+    select_telegram_artifacts,
+)
+from cloud.village_exports import VillageExports
+from src.catalog import Catalog
+from src.portable_controller import PortableConfig, PortableController
+from src.portable_processes import ProcessClient
+from src.presentation_exports import bundle_exports, join_workbooks, presentation_child
 
 
 GCS_CONFIG = "[cloud-storage]\ntype = google cloud storage\nenv_auth = true\nbucket_policy_only = true\nno_check_bucket = true\n"
 RECOVERY_CONTROLS = (("resume", "Resume"), ("new", "New session"))
+DEFAULT_LOCK_POLL_SECONDS = 45
+TERMINAL_STATUSES = {"completed", "completed_with_unresolved", "paused", "stopped"}
 
 
 class Coordinator:
@@ -93,27 +106,7 @@ def configure_bucket(bucket):
 
 
 def combine_workbooks(files, output):
-    combined = Workbook(write_only=True)
-    sheets = {}
-    for item in files:
-        with Path(item["path"]).open("rb") as handle:
-            source = load_workbook(handle, read_only=True)
-            try:
-                for original in source:
-                    rows = iter(original.values)
-                    header = next(rows, None)
-                    if header is None:
-                        continue
-                    if original.title not in sheets:
-                        sheet = combined.create_sheet(original.title)
-                        sheet.freeze_panes = "A2"
-                        sheet.append(header)
-                        sheets[original.title] = sheet
-                    for row in rows:
-                        sheets[original.title].append(row)
-            finally:
-                source.close()
-    combined.save(output)
+    return join_workbooks(files, output)
 
 
 def read_cpu_seconds():
@@ -151,6 +144,276 @@ def format_usage_summary(started_wall, started_cpu):
     return metrics, line
 
 
+def _build_subscriber_notifiers(primary_notifier, inputs, subscribers):
+    """Build notifier instances for primary requester and any attached subscribers."""
+    primary_chat = str(inputs.get("chat_id") or getattr(primary_notifier, "chat_id", "") or "primary")
+    primary_msg = str(inputs.get("status_message_id") or "")
+    seen = {primary_chat: (primary_notifier, primary_msg)}
+    token = getattr(primary_notifier, "token", "")
+    for sub in subscribers or ():
+        chat_id = str(sub.get("chat_id") or "").strip()
+        msg_id = str(sub.get("status_message_id") or "").strip()
+        if not chat_id or not msg_id or chat_id in seen:
+            continue
+        extra = TelegramNotifier(token, chat_id)
+        extra.job_id = getattr(primary_notifier, "job_id", None)
+        extra.generation = getattr(primary_notifier, "generation", None)
+        extra.controls = getattr(primary_notifier, "controls", ())
+        seen[chat_id] = (extra, msg_id)
+    return list(seen.values())
+
+
+async def _broadcast_edit(primary_notifier, inputs, subscribers, text):
+    targets = _build_subscriber_notifiers(primary_notifier, inputs, subscribers)
+    for n, _ in targets:
+        n.controls = primary_notifier.controls
+    await asyncio.gather(*(asyncio.to_thread(n.edit_message, mid, text) for n, mid in targets), return_exceptions=True)
+
+
+async def _broadcast_send_document(primary_notifier, inputs, subscribers, path, caption):
+    targets = _build_subscriber_notifiers(primary_notifier, inputs, subscribers)
+    results = await asyncio.gather(*(asyncio.to_thread(n.send_document, path, caption) for n, _ in targets), return_exceptions=True)
+    return sum(1 for r in results if r is True), len(targets)
+
+
+def _filter_non_empty_artifacts(items):
+    """Never deliver unresolved/empty zero-row village workbooks."""
+    kept = []
+    for item in items:
+        if "rows" in item and int(item.get("rows") or 0) <= 0:
+            continue
+        p = Path(item.get("path", ""))
+        if p.is_file():
+            kept.append(item)
+    return kept
+
+
+async def _run_multi_village_session(
+    coordinator, job, root, remote_root, notifier, update_fn, *,
+    workers, controller_factory=PortableController,
+):
+    """Run all queued villages in ONE PortableController session with isolated per-village Drive prefixes."""
+    os.environ.setdefault("BHULEKH_SNAPSHOT_INTERVAL", "1000")
+    timings = PhaseTimings()
+    data_root = Path(root).resolve()
+    data_root.mkdir(parents=True, exist_ok=True)
+    rclone_conf = os.environ.get("GDRIVE_RCLONE_CONF")
+    villages = [validate_village_key(k) for k in job["villages"]]
+    lock_poll_seconds = max(5, int(os.environ.get("BHULEKH_LOCK_POLL_SECONDS", str(DEFAULT_LOCK_POLL_SECONDS))))
+    catalog = Catalog()
+    selected_villages = catalog.select(villages)
+    village_map = {f"{v['district_code']}/{v['tahasil_code']}/{v['village_code']}": v for v in selected_villages}
+
+    fresh_files = []
+    stale_keys = []
+    stores = {}
+    libraries = {}
+    cached_discovery = {}
+    cached_files = {}
+    total_reused_fast = 0
+    restart_from_scratch = job.get("action") == "restart"
+    retry_unresolved = job.get("action") == "retry"
+    held_locks = []
+    subscribers = list(job.get("subscribers") or [])
+
+    try:
+        await update_fn(f"🔎 Bhulekh · Checking Drive for {len(villages)} village(s)…", True, subscribers)
+
+        # Acquire locks for all villages; if another job already holds one, poll sparsely (45s).
+        for key in villages:
+            while True:
+                lease = await coordinator.call("acquire", village=key)
+                if lease.get("stop"):
+                    return "stopped", [], 0, 0, 0, 0, subscribers
+                if lease.get("subscribers") is not None:
+                    subscribers = lease["subscribers"]
+                if lease.get("acquired"):
+                    held_locks.append(key)
+                    break
+                await update_fn(
+                    f"⏳ Bhulekh · Downloading is in progress elsewhere\nWaiting for village {key} (next check in {lock_poll_seconds}s)…",
+                    True, subscribers,
+                )
+                await asyncio.sleep(lock_poll_seconds)
+
+        # Step 1: Check each village's isolated Drive cache (10-day rule; nothing expires).
+        with timings.measure("Drive check & restore"):
+            for key in villages:
+                ckpt = DriveCheckpoints(data_root, [key], rclone_conf, f"{remote_root}/villages/{key}")
+                lib = VillageExports(ckpt)
+                stores[key] = ckpt
+                libraries[key] = lib
+                await asyncio.to_thread(lib.load)
+                if not restart_from_scratch and not retry_unresolved and lib.fresh(key):
+                    try:
+                        item = await asyncio.to_thread(lib.fetch, key, data_root / "cached-downloads")
+                        if int(item.get("rows") or 0) > 0:
+                            fresh_files.append(item)
+                            total_reused_fast += int(item.get("khatas") or 0)
+                            continue
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                stale_keys.append(key)
+                if not restart_from_scratch:
+                    await asyncio.to_thread(ckpt.restore, None)
+
+        if not stale_keys:
+            return "completed", fresh_files, 0, total_reused_fast, 0, 0, subscribers
+
+        # Step 2: Single multi-village PortableController session for all stale/missing villages.
+        controller = controller_factory(data_root)
+        controller.render_default_export = False
+        session_id = None
+        final_snapshot = None
+        total_saved = 0
+        total_reused = total_reused_fast
+        total_unresolved_khatas = 0
+        unresolved_villages = 0
+        new_files = []
+
+        try:
+            await controller.open()
+            if (await coordinator.call("poll"))["stop"]:
+                return "stopped", fresh_files, 0, total_reused_fast, 0, 0, subscribers
+            config = PortableConfig(
+                workers=workers,
+                xml_timeout=60,
+                fallback_timeout=180,
+                recycle_after=0,
+                error_pause_seconds=30.0,
+                discovery_lanes=10,
+                discover_first=True,
+                reuse_saved_forever=not restart_from_scratch,
+                batch_persist_seconds=1.0,
+                batch_persist_tasks=25,
+            )
+            stale_village_rows = [village_map[k] for k in stale_keys]
+            session_id = await controller.start(stale_village_rows, config)
+            await update_fn(
+                f"🔎 Bhulekh · Discovering khatas across {len(stale_keys)} village(s) (1 min timeout/village)…",
+                True, subscribers,
+            )
+            started = time.monotonic()
+            next_poll = 0.0
+            discovery_reported = False
+            while True:
+                snap = controller.progress()
+                final_snapshot = snap
+                session_info = snap.get("session") or {}
+                status = session_info.get("status", "")
+                settling = snap.get("settling", False)
+                now_t = time.monotonic()
+                if now_t >= next_poll:
+                    next_poll = now_t + 15
+                    poll_res = await coordinator.call("poll")
+                    if poll_res.get("subscribers") is not None:
+                        subscribers = poll_res["subscribers"]
+                    if poll_res.get("stop"):
+                        controller.request_stop(reason="Stopped from Telegram")
+                metrics = snap.get("metrics") or {}
+                if not discovery_reported and not metrics.get("provisional") and metrics.get("villages_discovered", 0) + metrics.get("villages_unresolved", 0) == len(stale_keys):
+                    discovery_reported = True
+                    new_target_count = max(0, int(metrics.get("assigned", 0)) - int(metrics.get("reused", 0)))
+                    await update_fn(
+                        format_progress_text(snap, len(stale_keys), now_t - started, "per_village")
+                        + f"\nAll {workers} workers splitting {new_target_count:,} khatas evenly.",
+                        True, subscribers,
+                    )
+                else:
+                    snap["metrics"]["villages_complete"] = len(completed_villages(getattr(controller, "session", None)))
+                    await update_fn(
+                        format_progress_text(snap, len(stale_keys), now_t - started, "per_village"),
+                        False, subscribers,
+                    )
+                if status in TERMINAL_STATUSES and not settling:
+                    break
+                await asyncio.sleep(0.5)
+
+            session_state = await controller.writer.call("load", session_id, timeout=60)
+            final_status = final_snapshot["session"]["status"]
+            if final_status in ("stopped", "paused"):
+                # Save partial progress per village so nothing downloaded is lost.
+                for key in stale_keys:
+                    try:
+                        await asyncio.to_thread(stores[key].save, session_id)
+                        await coordinator.call("checkpoint", village=key, session_id=session_id, status=final_status)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                return final_status, fresh_files, 0, total_reused_fast, 0, 0, subscribers
+
+            session_for_export = archived_export_state(session_state, controller.latest)
+            done_keys = {t["key"] for t in session_for_export["tasks"].values() if t["status"] in ("done", "reused")}
+            records = {k: controller.latest[k] for k in done_keys if k in controller.latest}
+
+            m = final_snapshot.get("metrics") or {}
+            total_saved = int(m.get("saved", 0) or 0)
+            total_reused += int(m.get("reused", 0) or 0)
+            total_unresolved_khatas = int(m.get("unresolved", 0) or 0)
+            unresolved_villages = int(m.get("villages_unresolved", 0) or 0) + (
+                1 if m.get("unresolved", 0) and not m.get("villages_unresolved", 0) else 0
+            )
+
+            # Reuse already-clean Drive workbooks when a village's records did not change.
+            for key in sorted(completed_villages(session_state)):
+                if key in libraries and libraries[key].unchanged(key):
+                    try:
+                        cached_files[key] = await asyncio.to_thread(libraries[key].fetch, key, data_root / "cached-downloads")
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+
+            # Step 3: Render clean per-village Excel files ONCE in parallel (skipping empty/unresolved).
+            await update_fn("📄 Bhulekh · Preparing clean Excel files…", True, subscribers)
+            child = ProcessClient(presentation_child, str(data_root))
+            try:
+                export_result = await child.call(
+                    "prepare",
+                    {
+                        "session": session_for_export,
+                        "latest": records,
+                        "mode": "per_village",
+                        "cached_files": cached_files,
+                        "bundle_single": False,
+                        "bundle": False,
+                        "skip_empty": True,
+                    },
+                    timeout=300,
+                )
+            finally:
+                child.kill()
+            new_files = _filter_non_empty_artifacts(export_result.get("files") or [])
+
+            # Step 4: Save & publish each village to its isolated Drive prefix (bounded parallelism).
+            await update_fn("☁️ Bhulekh · Saving records & clean workbooks to Drive…", True, subscribers)
+            artifact_by_key = {a.get("village_key"): a for a in new_files if a.get("village_key")}
+            sem = asyncio.Semaphore(4)
+
+            async def persist_village(key):
+                async with sem:
+                    ckpt = stores[key]
+                    lib = libraries[key]
+                    v_info = session_state.get("villages", {}).get(key, {})
+                    if v_info.get("status") != "discovered":
+                        return
+                    await asyncio.to_thread(ckpt.save, session_id)
+                    if key in artifact_by_key:
+                        await asyncio.to_thread(lib.publish, [artifact_by_key[key]], session_state, records)
+                    await coordinator.call("checkpoint", village=key, session_id=session_id, status=final_status)
+
+            await asyncio.gather(*(persist_village(k) for k in stale_keys), return_exceptions=True)
+        finally:
+            await controller.close()
+
+        all_files = _filter_non_empty_artifacts(fresh_files + new_files)
+        status = "completed_with_unresolved" if unresolved_villages else "completed"
+        return status, all_files, total_saved, total_reused, total_unresolved_khatas, unresolved_villages, subscribers
+    finally:
+        for key in held_locks:
+            try:
+                await coordinator.call("release", village=key)
+            except Exception:
+                pass
+
+
 async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=run_cloud_scrape):
     started_wall = time.monotonic()
     started_cpu = read_cpu_seconds()
@@ -158,73 +421,92 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
         remote_root = f"cloud-storage:{remote_root}/bhulekh"
     remote_root = remote_root.rstrip("/")
     inputs = job["inputs"]
-    message_id = inputs["status_message_id"]
     villages = job["villages"]
     worker_limit = min(15, max(1, int(os.environ.get("BHULEKH_JOB_WORKER_LIMIT", "10"))))
     workers = max(1, min(worker_limit, int(inputs["workers"])))
+    lock_poll_seconds = max(5, int(os.environ.get("BHULEKH_LOCK_POLL_SECONDS", str(DEFAULT_LOCK_POLL_SECONDS))))
     last_update = 0.0
+    subscribers = list(job.get("subscribers") or [])
 
-    async def update(text, force=False):
-        nonlocal last_update
+    async def update(text, force=False, subs=None):
+        nonlocal last_update, subscribers
+        if subs is not None:
+            subscribers = subs
         if force or time.monotonic() - last_update >= 4:
-            await asyncio.to_thread(notifier.edit_message, message_id, text)
+            await _broadcast_edit(notifier, inputs, subscribers, text)
             last_update = time.monotonic()
 
     notifier.controls = (("stop", "Stop"),)
     await update(f"⬇️ Bhulekh · Cloud Run started\n{len(villages)} villages · {workers} browser workers", True)
+
     files = []
     unresolved = 0
     total_saved = 0
     total_reused = 0
     total_unresolved_khatas = 0
-    for position, key in enumerate(villages, 1):
-        key = validate_village_key(key)
-        while True:
-            lease = await coordinator.call("acquire", village=key)
-            if lease.get("stop"):
-                return "stopped"
-            if lease.get("acquired"):
-                break
-            await update(f"⏳ Bhulekh · Waiting for a shared village\nVillage {position}/{len(villages)}")
-            await asyncio.sleep(8)
 
-        checkpoint = lease.get("checkpoint") or {}
-        existing = checkpoint.get("status")
-        retry = job.get("action") == "retry" and existing == "completed_with_unresolved"
-        resume = checkpoint.get("session") if retry or existing in ("paused", "stopped") else None
+    if scrape is run_cloud_scrape:
+        (
+            session_status, files, total_saved, total_reused,
+            total_unresolved_khatas, unresolved, subscribers,
+        ) = await _run_multi_village_session(
+            coordinator, job, root, remote_root, notifier, update, workers=workers,
+        )
+        if session_status in ("paused", "stopped"):
+            return session_status
+    else:
+        # Custom per-village scrape adapter path (used by unit tests/injectable runners).
+        for position, key in enumerate(villages, 1):
+            key = validate_village_key(key)
+            while True:
+                lease = await coordinator.call("acquire", village=key)
+                if lease.get("stop"):
+                    return "stopped"
+                if lease.get("subscribers") is not None:
+                    subscribers = lease["subscribers"]
+                if lease.get("acquired"):
+                    break
+                await update(f"⏳ Bhulekh · Waiting for a shared village\nVillage {position}/{len(villages)}")
+                await asyncio.sleep(lock_poll_seconds)
 
-        async def progress(text):
-            title, _, detail = text.partition("\n")
-            important = ("Khatas:" in text) or ("Already saved:" in text) or ("Saving records" in text) or ("Discovering" in text)
-            await update(f"{title}\nVillage {position}/{len(villages)} · {len(files)} files ready\n{detail}", force=important)
+            checkpoint = lease.get("checkpoint") or {}
+            existing = checkpoint.get("status")
+            retry = job.get("action") == "retry" and existing == "completed_with_unresolved"
+            resume = checkpoint.get("session") if retry or existing in ("paused", "stopped") else None
 
-        try:
-            # Each invocation is sequential within this process. No second execution can write
-            # to this village's prefix while the coordinator lease is held.
-            os.environ["GDRIVE_REMOTE_BASE"] = f"{remote_root}/villages/{key}"
-            result = await scrape(
-                key, workers=workers, data_root=Path(root) / key, resume_session=resume,
-                retry_unresolved=retry, control=VillageControl(coordinator, key),
-                on_progress=progress, send_exports=False,
-            )
-        finally:
-            await coordinator.call("release", village=key)
-        if result["status"] in ("paused", "stopped"):
-            return result["status"]
-        if result["status"] != "completed":
-            unresolved += 1
-        m = result.get("metrics") or {}
-        total_saved += int(m.get("saved", 0) or 0)
-        total_reused += int(m.get("reused", 0) or 0)
-        total_unresolved_khatas += int(m.get("unresolved", 0) or 0)
-        files.extend((result.get("export") or {}).get("files", []))
+            async def progress(text):
+                title, _, detail = text.partition("\n")
+                important = ("Khatas:" in text) or ("Already saved:" in text) or ("Saving records" in text) or ("Discovering" in text)
+                await update(f"{title}\nVillage {position}/{len(villages)} · {len(files)} files ready\n{detail}", force=important)
 
-    if (await coordinator.call("poll"))["stop"]:
+            try:
+                os.environ["GDRIVE_REMOTE_BASE"] = f"{remote_root}/villages/{key}"
+                result = await scrape(
+                    key, workers=workers, data_root=Path(root) / key, resume_session=resume,
+                    retry_unresolved=retry, control=VillageControl(coordinator, key),
+                    on_progress=progress, send_exports=False,
+                )
+            finally:
+                await coordinator.call("release", village=key)
+            if result["status"] in ("paused", "stopped"):
+                return result["status"]
+            if result["status"] != "completed":
+                unresolved += 1
+            m = result.get("metrics") or {}
+            total_saved += int(m.get("saved", 0) or 0)
+            total_reused += int(m.get("reused", 0) or 0)
+            total_unresolved_khatas += int(m.get("unresolved", 0) or 0)
+            files.extend(_filter_non_empty_artifacts((result.get("export") or {}).get("files", [])))
+
+    poll_state = await coordinator.call("poll")
+    if poll_state.get("subscribers") is not None:
+        subscribers = poll_state["subscribers"]
+    if poll_state["stop"]:
         return "stopped"
     mode = inputs["export_mode"]
     export = {"files": files}
     if mode == "combined" and len(files) > 1:
-        await update("📄 Bhulekh · Preparing the combined workbook", True)
+        await update("📄 Bhulekh · Joining clean per-village Excel files…", True)
         combined = Path(root) / "All_villages.xlsx"
         await asyncio.to_thread(combine_workbooks, files, combined)
         export = {"files": [{"path": str(combined)}]}
@@ -239,14 +521,14 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
 
     delivered = 0
     for path in selected:
-        if (await coordinator.call("poll"))["stop"]:
+        poll_state = await coordinator.call("poll")
+        if poll_state.get("subscribers") is not None:
+            subscribers = poll_state["subscribers"]
+        if poll_state["stop"]:
             return "stopped"
-        # Telegram imposes per-chat send limits. Transient failures leave the saved
-        # workbooks available via Get files.
-        if await asyncio.to_thread(notifier.send_document, path, f"Bhulekh · {path.name}"):
+        sent_count, _ = await _broadcast_send_document(notifier, inputs, subscribers, path, f"Bhulekh · {path.name}")
+        if sent_count:
             delivered += 1
-        if len(selected) > 1:
-            await asyncio.sleep(1)
 
     metrics, usage_line = format_usage_summary(started_wall, started_cpu)
     print(json.dumps(metrics), flush=True)
@@ -259,8 +541,10 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
         f"Khatas: {total_saved:,} saved · {total_reused:,} reused · {total_unresolved_khatas:,} unresolved\n"
         f"{usage_line}"
     )
+    if not selected and not oversized and unresolved:
+        text += "\nNo valid Excel file was sent for unresolved/empty villages. Tap Retry unresolved to try again."
     if unresolved:
-        text += f"\n{unresolved} villages had unresolved work."
+        text += f"\n{unresolved} village(s) had unresolved work."
     if oversized:
         text += f"\n{len(oversized)} workbook(s) were too large for Telegram."
     if delivered < len(selected):

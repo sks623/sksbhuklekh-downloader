@@ -539,9 +539,18 @@ async function handleCallback(env, query) {
       revision: state.selectionRevision, inputs: { workers: String(state.workers), export_mode: state.exportMode,
       chat_id: String(chatId), status_message_id: String(statusMsgId),
     } });
-    if (result.error) await tg(env, 'editMessageText', {
-      chat_id: chatId, message_id: statusMsgId, text: result.error, reply_markup: { inline_keyboard: [] },
-    });
+    if (result.error) {
+      await tg(env, 'editMessageText', {
+        chat_id: chatId, message_id: statusMsgId, text: result.error, reply_markup: { inline_keyboard: [] },
+      });
+    } else if (result.attached) {
+      await tg(env, 'editMessageText', {
+        chat_id: chatId,
+        message_id: statusMsgId,
+        text: `⏳ Bhulekh · Downloading is in progress\n${result.message || 'You will receive the file as soon as it finishes.'}`,
+        reply_markup: { inline_keyboard: [[jobButton('stop', 'Stop', result.job_id)]] },
+      });
+    }
     await renderCurrentView(env, chatId, messageId, await loadState(env, chatId));
     return;
   }

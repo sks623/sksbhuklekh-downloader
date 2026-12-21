@@ -37,7 +37,7 @@ def parse_khatas(raw):
     return values
 
 
-def fetch_khatas(village, timeout=15):
+def fetch_khatas(village, timeout=60):
     url = SERVICE + '?' + urlencode({'dCode': village['district_code'], 'tCode': village['tahasil_code'], 'vCode': village['village_code']})
     with urlopen(url, timeout=timeout) as response:
         raw = response.read(16_000_001)

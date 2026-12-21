@@ -12,6 +12,15 @@ FIELDS = {
 }
 HEADER = re.compile(r'Plot\s*(?:No|Number)|ପ୍ଲଟ|କିସମ|ରକବା|Remarks|ମନ୍ତବ୍ୟ', re.I)
 TOTAL = re.compile(r'\b(?:grand\s+)?total\b|ମୋଟ|ସର୍ବମୋଟ', re.I)
+PLOT_SUMMARY = re.compile(r'^\d+\s+plots?$', re.I)
+
+
+def is_junk_plot_row(values):
+    """Return True for portal column-number header rows (7|8|9|1|0) and N plot(s) summary rows."""
+    cells = [str(v).strip() if v is not None else '' for v in values[:5]]
+    if len(cells) >= 5 and tuple(cells[:5]) == ('7', '8', '9', '1', '0'):
+        return True
+    return bool(cells and PLOT_SUMMARY.match(cells[0]))
 
 
 def soup_html(html):
@@ -60,6 +69,8 @@ def parse_ror(html):
             # Four-column layouts have no separate Kisam Details column.
             if len(values) == 4:
                 values.insert(2, '')
+            if is_junk_plot_row(values):
+                continue
             plots.append((values + [''] * 5)[:5])
     data['plots'] = plots
     identity = {}

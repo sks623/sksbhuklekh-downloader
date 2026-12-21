@@ -372,6 +372,9 @@ async def test_runner_cutoff_publishes_checkpoint_before_handoff(tmp_path, monke
         def fresh(self, _):
             return False
 
+        def classify_villages(self, keys, now=None):
+            return [], list(keys)
+
         def cached_discovery(self):
             return {}
 

@@ -73,8 +73,8 @@ class DirectBrowser:
             await self.runtime.stop()
 
 
-async def dropdown_discovery(village):
-    scraper = BhulekhPlaywrightScraper(timeout_ms=15000)
+async def dropdown_discovery(village, timeout_ms=60000):
+    scraper = BhulekhPlaywrightScraper(timeout_ms=timeout_ms)
     try:
         await scraper.start()
         await scraper.bootstrap()

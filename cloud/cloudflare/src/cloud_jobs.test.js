@@ -117,3 +117,25 @@ test('Cloud Run dispatch signs its token request and passes only the job ID and 
     { name: 'BHULEKH_GENERATION', value: '2' },
   ]);
 });
+
+test('second user requesting an active village attaches as subscriber without launching a duplicate job', async () => {
+  const { action, submit, cloud, launched } = fixture();
+  const village = '6/3/502';
+  assert.ok((await submit('a', '11', [village])).ok);
+  await cloud.alarm();
+  await action({ ...runner('a'), action: 'claim' });
+  const second = await submit('b', '22', [village]);
+  assert.equal(second.attached, true);
+  assert.equal(second.job_id, 'a');
+  assert.match(second.message, /Downloading is in progress/);
+  await cloud.alarm();
+  assert.deepEqual(launched, ['a']);
+  const poll = await action({ ...runner('a'), action: 'poll' });
+  assert.equal(poll.subscribers.length, 1);
+  assert.equal(poll.subscribers[0].chat_id, '22');
+  // Unsubscribing user B must not stop user A's job.
+  const unsub = await action({ id: 'a', owner: '22', chat: '22', action: 'stop' });
+  assert.equal(unsub.unsubscribed, true);
+  assert.equal((await action({ ...runner('a'), action: 'poll' })).stop, false);
+  assert.equal((await action({ ...runner('a'), action: 'poll' })).subscribers.length, 0);
+});

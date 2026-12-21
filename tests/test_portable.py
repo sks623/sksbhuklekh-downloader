@@ -281,3 +281,58 @@ def test_legacy_import_preserves_unverified_history_without_fresh_reuse(tmp_path
     import_sqlite(store,source,catalog)
     assert len(store.versions)==2
     assert hashlib.sha256(source.read_bytes()).hexdigest()==checksum
+
+
+def test_junk_plot_rows_removed_and_empty_khata_kept(tmp_path):
+    from openpyxl import load_workbook
+    from src.portable_controller import PortableConfig
+    from src.portable_store import record_key
+    from src.ror_parser import is_junk_plot_row, parse_ror
+
+    cfg = PortableConfig(workers=10)
+    cfg.validate()
+    assert cfg.xml_timeout == 60
+    assert cfg.recycle_after == 0
+    assert cfg.error_pause_seconds == 30.0
+
+    assert is_junk_plot_row(['6 plots', '', '', '6', '7500'])
+    assert is_junk_plot_row(['1 plot', None, None, '0', '0500'])
+    assert is_junk_plot_row(['7', '8', '9', '1', '0'])
+    assert not is_junk_plot_row(['7', 'ସଡକ', 'ପକ୍କା ସଡକ', '0', '8200'])
+
+    html = (
+        '<span id="gvfront_ctl02_lblName">Tenant</span>'
+        '<table>'
+        '<tr><th>Plot</th><th>Kisam</th><th>Kisam details</th><th>Area</th><th>Remarks</th></tr>'
+        '<tr><td>7</td><td>8</td><td>9</td><td>1</td><td>0</td></tr>'
+        '<tr><td>66</td><td>ସଡକ</td><td>ପକ୍କା ସଡକ</td><td>0</td><td>8200</td></tr>'
+        '<tr><td>1 plot</td><td></td><td></td><td>0</td><td>8200</td></tr>'
+        '</table>'
+    )
+    parsed = parse_ror(html)
+    assert parsed['plots'] == [['66', 'ସଡକ', 'ପକ୍କା ସଡକ', '0', '8200']]
+
+    # Legacy saved records containing junk rows must export cleanly and keep blank row for empty khatas.
+    v = village(0)
+    state = session(1)
+    d = Dispatcher(state)
+    d.register(v, ['1', '14'], lambda _: False)
+    latest = {}
+    state['tasks'][record_key(v, '1')]['status'] = 'done'
+    state['tasks'][record_key(v, '14')]['status'] = 'done'
+    latest[record_key(v, '1')] = make_record(v, '1', {
+        'plots': [['6 plots', '', '', '6', '7500'], ['7', '8', '9', '1', '0'], ['66', 'ସଡକ', '', '0', '8200']],
+    }, state['id'])
+    latest[record_key(v, '14')] = make_record(v, '14', {
+        'plots': [['7', '8', '9', '1', '0']],
+    }, state['id'])
+    result = export_session(tmp_path, state, latest)
+    assert result['rows'] == 2
+    wb = load_workbook(result['path'], read_only=True)
+    try:
+        rows = list(wb['RoR Data'].iter_rows(values_only=True))
+        header = rows[0]
+        pi = header.index('Plot')
+        assert [r[pi] for r in rows[1:]] == ['66', None]
+    finally:
+        wb.close()

@@ -102,7 +102,7 @@ async def test_controller_streams_retries_recycles_and_resumes(tmp_path):
     ctl=PortableController(tmp_path,factory,discover)
     await ctl.open()
     try:
-        await ctl.start([make_village(i) for i in range(5)],PortableConfig(workers=2,recycle_after=1,record_timeout=1))
+        await ctl.start([make_village(i) for i in range(5)],PortableConfig(workers=2,recycle_after=1,record_timeout=1,error_pause_seconds=0))
         observed_streaming=False
         deadline=time.monotonic()+40
         while not ctl.runner.done() and time.monotonic()<deadline:
@@ -130,7 +130,7 @@ async def test_hung_record_does_not_block_healthy_lane(tmp_path):
     def discover(village,timeout):return ['hang','1','2']
     ctl=PortableController(tmp_path,factory,discover);await ctl.open()
     try:
-        await ctl.start([make_village(0)],PortableConfig(workers=2,record_timeout=.3))
+        await ctl.start([make_village(0)],PortableConfig(workers=2,record_timeout=.3,error_pause_seconds=0))
         await asyncio.wait_for(ctl.runner,25)
         assert ctl.dispatcher.metrics()['saved']==2
         assert ctl.dispatcher.metrics()['unresolved']==1
@@ -160,7 +160,7 @@ async def test_pause_then_resume_same_session(tmp_path):
     def factory(target,*args):return ProcessClient(fake_browser if target is browser_child else target,*args)
     ctl=PortableController(tmp_path,factory,lambda v,t:['hang','1','2']);await ctl.open()
     try:
-        sid=await ctl.start([make_village(0)],PortableConfig(workers=2,record_timeout=.3))
+        sid=await ctl.start([make_village(0)],PortableConfig(workers=2,record_timeout=.3,error_pause_seconds=0))
         await asyncio.sleep(.5)
         ctl.request_stop(True)
         await asyncio.wait_for(ctl.runner,15)
@@ -180,7 +180,7 @@ async def test_portal_outage_three_checks_then_pause(tmp_path):
         return ProcessClient(all_errors,str(log)) if target is browser_child else ProcessClient(target,*args)
     ctl=PortableController(tmp_path,factory,lambda v,t:['bad1','bad2','bad3','bad4']);await ctl.open()
     try:
-        await ctl.start([make_village(0)],PortableConfig(workers=2,health_backoff=.01,health_timeout=1))
+        await ctl.start([make_village(0)],PortableConfig(workers=2,health_backoff=.01,health_timeout=1,error_pause_seconds=0))
         await asyncio.wait_for(ctl.runner,25)
         assert ctl.session['status']=='paused' and 'three health checks' in ctl.session['reason']
         assert log.read_text().splitlines()==['health']*3
@@ -240,3 +240,30 @@ async def test_locked_export_keeps_run_complete_and_writer_usable(tmp_path):
         result=await ctl.writer.call('export',state)
         assert result['rows']==1 and len(launched)==1
     finally:await ctl.close()
+
+
+@pytest.mark.asyncio
+async def test_discover_first_no_recycle_and_isolated_error_pause(tmp_path):
+    launched = []
+    def factory(target, *args):
+        client = ProcessClient(fake_browser if target is browser_child else target, *args)
+        if target is browser_child:
+            launched.append(client)
+        return client
+    def discover(village, timeout):
+        return ['1', '2', '3'] if village['village_code'] == '0' else ['4', '5', '6']
+    ctl = PortableController(tmp_path, factory, discover)
+    await ctl.open()
+    try:
+        await ctl.start(
+            [make_village(0), make_village(1)],
+            PortableConfig(workers=2, recycle_after=0, error_pause_seconds=0.5, discover_first=True, reuse_saved_forever=True),
+        )
+        await asyncio.wait_for(ctl.runner, 25)
+        assert ctl.session['status'] == 'completed'
+        assert ctl.dispatcher.metrics()['saved'] == 6
+        assert ctl.session['stage'] == 'balanced'
+        # With recycle_after=0 and no errors, exactly 1 browser per worker is launched (2 total).
+        assert len(launched) == 2
+    finally:
+        await ctl.close()

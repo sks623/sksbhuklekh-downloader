@@ -108,3 +108,41 @@ async def test_cloud_runner_supports_google_drive_per_village_prefix(tmp_path, m
         "gdrive:BhulekhPortable/portable_data/villages/6/3/502",
         "gdrive:BhulekhPortable/portable_data/villages/6/3/503",
     ]
+
+
+@pytest.mark.asyncio
+async def test_cloud_runner_skips_empty_unresolved_workbook_and_broadcasts_to_subscribers(tmp_path, monkeypatch):
+    class SubCoordinator(Coordinator):
+        def __init__(self):
+            super().__init__()
+            self.subs = [{"owner": "22", "chat_id": "22", "status_message_id": "99"}]
+
+        async def call(self, action, **fields):
+            res = await super().call(action, **fields)
+            res["subscribers"] = self.subs
+            return res
+
+    sent = []
+    edits = []
+    monkeypatch.setattr("cloud.run_scrape.TelegramNotifier.send_document", lambda self, path, caption="": sent.append((self.chat_id, Path(path).name)) or True)
+    monkeypatch.setattr("cloud.run_scrape.TelegramNotifier.edit_message", lambda self, mid, text: edits.append((self.chat_id, mid, text)))
+
+    from cloud.run_scrape import TelegramNotifier
+
+    async def scrape(key, *, data_root, **_):
+        data_root.mkdir(parents=True)
+        path = data_root / (key.replace("/", "-") + ".xlsx")
+        path.write_bytes(b"fixture")
+        if key == "6/3/502":
+            return {"status": "completed_with_unresolved", "metrics": {"saved": 0, "reused": 0, "unresolved": 0},
+                    "export": {"files": [{"path": str(path), "name": path.name, "rows": 0}]}}
+        return {"status": "completed", "metrics": {"saved": 5, "reused": 0, "unresolved": 0},
+                "export": {"files": [{"path": str(path), "name": path.name, "rows": 5}]}}
+
+    primary = TelegramNotifier("tok", "11")
+    result = await scrape_request(SubCoordinator(), job(), tmp_path, "my-bucket", primary, scrape)
+    assert result == "completed_with_unresolved"
+    # Empty 502 workbook must NOT be sent; valid 503 workbook goes to BOTH primary (11) and subscriber (22).
+    assert sorted(sent) == [("11", "6-3-503.xlsx"), ("22", "6-3-503.xlsx")]
+    assert any(chat == "22" for chat, _, _ in edits)
+    assert any("1 village(s) had unresolved work." in txt for _, _, txt in edits)

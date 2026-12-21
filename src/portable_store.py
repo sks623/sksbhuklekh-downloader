@@ -133,9 +133,10 @@ def read_lines(path, repair=False):
 
 
 class JsonStore:
-    def __init__(self, root, read_only=False):
+    def __init__(self, root, read_only=False, snapshot_interval=100):
         self.root = Path(root)
         self.read_only = read_only
+        self.snapshot_interval = max(1, int(snapshot_interval))
         self.latest, self.versions, self.session_cache = {}, set(), {}
         self.index_dirty, self.index_updates = set(), 0
         self.last_index_flush = time.monotonic()
@@ -209,7 +210,7 @@ class JsonStore:
             handle.write(encode(event) + b'\n')
             handle.flush()
             os.fsync(handle.fileno())
-        if previous is None or session.get('revision', 0) % 100 == 0 or session['status'] != 'running':
+        if previous is None or session.get('revision', 0) % self.snapshot_interval == 0 or session['status'] != 'running':
             self._snapshot(folder,session)
         self.session_cache[sid] = session
         if session['status'] != 'running': self.flush_indexes()
@@ -241,7 +242,7 @@ class JsonStore:
             handle.write(encode(event)+b'\n');handle.flush();os.fsync(handle.fileno())
         state.update(payload['changes']);state['tasks'].update(payload['tasks'])
         apply_allocations(state,event['allocation_changes'])
-        if state.get('revision',0)%100==0 or state['status']!='running':self._snapshot(folder,state)
+        if state.get('revision',0)%self.snapshot_interval==0 or state['status']!='running':self._snapshot(folder,state)
         if state['status']!='running':self.flush_indexes()
 
     def _snapshot(self,folder,state):

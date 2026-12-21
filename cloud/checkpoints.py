@@ -23,6 +23,7 @@ class DriveCheckpoints:
         self.remote = (remote or DEFAULT_REMOTE_BASE).rstrip("/")
         self.index = {}
         self.index_loaded = False
+        self._verified = False
         self.index_path = f"{self.remote}/checkpoint-index-v1.json"
 
     def _run(self, *args, missing=False):
@@ -57,6 +58,8 @@ class DriveCheckpoints:
                    for kind in ("records", "manifests", "indexes") for village in self.villages)
 
     def verify_access(self):
+        if self._verified:
+            return
         # Challenge the same folder used for checkpoints, including write access.
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
@@ -66,6 +69,7 @@ class DriveCheckpoints:
             self._run("copyto", str(probe), remote_probe, "--ignore-times")
             if self._run("cat", remote_probe) != payload:
                 raise RuntimeError("Drive write verification failed")
+        self._verified = True
 
     def load_index(self):
         if not self.index_loaded:
@@ -75,10 +79,8 @@ class DriveCheckpoints:
 
     def restore(self, session_id=None):
         self.load_index()
-        legacy = [village for village in self.villages
-                  if f"records/{village}/ror.jsonl" not in self.index]
-        if legacy:
-            pull_for_villages(self.root, legacy, self.remote, self.config, exact=True)
+        if not self.index:
+            pull_for_villages(self.root, self.villages, self.remote, self.config, exact=True)
         selected = {name: checksum for name, checksum in self.index.items()
                     if self._selected(name, session_id)}
         if session_id and f"sessions/{session_id}/state.json" not in selected:
@@ -95,7 +97,7 @@ class DriveCheckpoints:
             listing.write_text("\n".join(sorted(hashes)) + "\n")
             blobs = staging / "blobs"
             self._run("copy", f"{self.remote}/checkpoint-blobs-v1", str(blobs),
-                      "--files-from-raw", str(listing))
+                      "--files-from-raw", str(listing), "--transfers", "16", "--checkers", "16", "--fast-list")
             for checksum in hashes:
                 if digest(blobs / checksum) != checksum:
                     raise RuntimeError("Drive checkpoint integrity verification failed")
@@ -130,8 +132,8 @@ class DriveCheckpoints:
                 raise RuntimeError("Controller did not write a session checkpoint")
             if any(blobs.iterdir()):
                 remote_blobs = f"{self.remote}/checkpoint-blobs-v1"
-                self._run("copy", str(blobs), remote_blobs, "--immutable", "--checksum")
-                self._run("check", str(blobs), remote_blobs, "--one-way")
+                self._run("copy", str(blobs), remote_blobs, "--immutable", "--checksum",
+                          "--transfers", "16", "--checkers", "16")
             index = staging / "index.json"
             index.write_text(json.dumps(next_index, separators=(",", ":")), encoding="utf-8")
             self._run("copyto", str(index), self.index_path, "--ignore-times")
@@ -147,3 +149,20 @@ class DriveCheckpoints:
 
     def prune_exports(self):
         self._run("delete", f"{self.remote}/generated-exports", "--min-age", "30d", missing=True)
+
+
+class VillageStoreGroup:
+    """Coordinate isolated per-village DriveCheckpoints under a shared remote root."""
+
+    def __init__(self, root, villages, config, remote_root):
+        self.root = Path(root)
+        self.villages = tuple(villages)
+        self.config = config
+        self.remote_root = remote_root.rstrip("/")
+        self.stores = {
+            key: DriveCheckpoints(self.root / key, [key], config, f"{self.remote_root}/villages/{key}")
+            for key in self.villages
+        }
+
+    def store(self, key):
+        return self.stores[key]
