@@ -166,7 +166,7 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
 
     async def update(text, force=False):
         nonlocal last_update
-        if force or time.monotonic() - last_update >= 8:
+        if force or time.monotonic() - last_update >= 4:
             await asyncio.to_thread(notifier.edit_message, message_id, text)
             last_update = time.monotonic()
 
@@ -174,6 +174,9 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
     await update(f"⬇️ Bhulekh · Cloud Run started\n{len(villages)} villages · {workers} browser workers", True)
     files = []
     unresolved = 0
+    total_saved = 0
+    total_reused = 0
+    total_unresolved_khatas = 0
     for position, key in enumerate(villages, 1):
         key = validate_village_key(key)
         while True:
@@ -192,7 +195,8 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
 
         async def progress(text):
             title, _, detail = text.partition("\n")
-            await update(f"{title}\nVillage {position}/{len(villages)} · {len(files)} files ready\n{detail}")
+            important = ("Khatas:" in text) or ("Already saved:" in text) or ("Saving records" in text) or ("Discovering" in text)
+            await update(f"{title}\nVillage {position}/{len(villages)} · {len(files)} files ready\n{detail}", force=important)
 
         try:
             # Each invocation is sequential within this process. No second execution can write
@@ -209,6 +213,10 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
             return result["status"]
         if result["status"] != "completed":
             unresolved += 1
+        m = result.get("metrics") or {}
+        total_saved += int(m.get("saved", 0) or 0)
+        total_reused += int(m.get("reused", 0) or 0)
+        total_unresolved_khatas += int(m.get("unresolved", 0) or 0)
         files.extend((result.get("export") or {}).get("files", []))
 
     if (await coordinator.call("poll"))["stop"]:
@@ -245,7 +253,12 @@ async def scrape_request(coordinator, job, root, remote_root, notifier, scrape=r
     notifier.controls = (("files", "Get files"), ("new", "New session"))
     if unresolved:
         notifier.controls += (("retry", "Retry unresolved"),)
-    text = f"✅ Bhulekh · Download finished\n{delivered} files sent · {len(villages)} villages selected\n{usage_line}"
+    text = (
+        f"✅ Bhulekh · Download finished\n"
+        f"{delivered} files sent · {len(villages)} villages selected\n"
+        f"Khatas: {total_saved:,} saved · {total_reused:,} reused · {total_unresolved_khatas:,} unresolved\n"
+        f"{usage_line}"
+    )
     if unresolved:
         text += f"\n{unresolved} villages had unresolved work."
     if oversized:

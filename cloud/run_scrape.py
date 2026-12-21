@@ -498,7 +498,7 @@ async def run_cloud_scrape(
         config = PortableConfig(workers=workers, experimental_workers=int(experimental_workers))
         session_id = (await controller.resume(resume_session, retry_unresolved=retry_unresolved)
                       if resume_session else await controller.start(selected_villages, config))
-        await notify("Checking the village lists for new khatas…")
+        await notify("Discovering khatas on Bhulekh…")
 
         while True:
             snap = controller.progress()

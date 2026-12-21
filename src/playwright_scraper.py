@@ -1,4 +1,5 @@
 import asyncio
+import os
 import time
 from contextlib import contextmanager
 from enum import StrEnum
@@ -45,7 +46,11 @@ class BhulekhPlaywrightScraper:
     async def start(self):
         try:
             self.playwright = await async_playwright().start()
-            self.browser = await self.playwright.chromium.launch(headless=self.headless, args=['--disable-blink-features=AutomationControlled'])
+            self.browser = await self.playwright.chromium.launch(
+                headless=self.headless,
+                executable_path=os.environ.get('BHULEKH_CHROMIUM_EXECUTABLE') or None,
+                args=['--disable-blink-features=AutomationControlled'],
+            )
             self.context = await self.browser.new_context(viewport={'width': 1366, 'height': 768}, locale='en-IN', timezone_id='Asia/Kolkata')
             self.page = await self.context.new_page()
             self.page.set_default_timeout(self.timeout_ms)
