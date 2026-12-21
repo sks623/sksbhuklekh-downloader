@@ -30,8 +30,8 @@ Cloudflare Worker (`bhulekh-telegram-bot.imsks623.workers.dev`)
    ▼
 Google Cloud Run Job (`bhulekh-download`, project `bhulekh-cloud-run-44718`, region `asia-south1`)
    ├─ Image: `asia-south1-docker.pkg.dev/bhulekh-cloud-run-44718/bhulekh/downloader:cloud-run-v6`
-   ├─ Compute per execution: `4 vCPUs`, `16 GiB RAM`, `--tasks 1`, `--parallelism 1`, `--max-retries 0`, `--task-timeout 6h`
-   ├─ Max concurrent executions: `10` (up to `40 vCPUs` / `160 GiB RAM` regional quota if all 10 run at once)
+   ├─ Compute per execution: `2 vCPUs`, `4 GiB RAM`, `--tasks 1`, `--parallelism 1`, `--max-retries 0`, `--task-timeout 6h`
+   ├─ Max concurrent executions: `10` (up to `20 vCPUs` / `40 GiB RAM` regional quota if all 10 run at once)
    ├─ Browser workers per execution: up to `10` (`BHULEKH_JOB_WORKER_LIMIT=10`)
    ├─ Runtime Service Account: `bhulekh-runtime@bhulekh-cloud-run-44718.iam.gserviceaccount.com`
    ├─ Dispatcher Service Account: `bhulekh-dispatcher@bhulekh-cloud-run-44718.iam.gserviceaccount.com`
@@ -87,8 +87,8 @@ All Bhulekh scraping, scheduling, browser management, identity validation, 3-cal
    - Existing legacy GitHub Actions files directly under `gdrive:BhulekhPortable/portable_data/` (`checkpoint-index-v1.json`, `checkpoint-blobs-v1/`, `generated-exports/`, `village-workbooks/`) remain untouched.
 4. **CPU-Seconds & Billable Compute Reporting:**
    - Every finished, paused, stopped, or failed Cloud Run execution reports:
-     - **Billed vCPU-seconds** (`elapsed_seconds × 4`)
-     - **Billed GiB-seconds** (`elapsed_seconds × 16`)
+     - **Billed vCPU-seconds** (`elapsed_seconds × 2`)
+     - **Billed GiB-seconds** (`elapsed_seconds × 4`)
      - **Wall elapsed seconds**
      - **Actual CPU-seconds** (`RUSAGE_SELF + RUSAGE_CHILDREN` on Linux)
    - Printed both as a structured JSON line (`{"event": "cloud_run_usage", ...}`) in Cloud Run logs and appended directly to the final Telegram status card.
@@ -129,4 +129,4 @@ npx --yes wrangler@3.114.17 deploy --keep-vars \
 ```
 
 ### Quota Note for 10 Concurrent Jobs
-At `4 vCPUs / 16 GiB RAM` per execution, **10 simultaneous executions** can request up to **40 vCPUs and 160 GiB RAM** in `asia-south1`. Check **IAM & Admin → Quotas & System Limits** in Google Cloud Console for `asia-south1` Cloud Run CPU/Memory limits if launching all 10 jobs at once.
+At `2 vCPUs / 4 GiB RAM` per execution, **10 simultaneous executions** can request up to **20 vCPUs and 40 GiB RAM** in `asia-south1`. Check **IAM & Admin → Quotas & System Limits** in Google Cloud Console for `asia-south1` Cloud Run CPU/Memory limits if launching all 10 jobs at once.
