@@ -105,7 +105,44 @@ def combine_workbooks(files, output):
     combined.save(output)
 
 
+def read_cpu_seconds():
+    """Return total CPU seconds consumed by this process and its waited-for children."""
+    try:
+        import resource
+        own = resource.getrusage(resource.RUSAGE_SELF)
+        kids = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return own.ru_utime + own.ru_stime + kids.ru_utime + kids.ru_stime
+    except ImportError:
+        return time.process_time()
+
+
+def format_usage_summary(started_wall, started_cpu):
+    """Build billable Cloud Run vCPU-seconds/GiB-seconds and actual CPU-seconds metrics."""
+    elapsed = max(0.0, time.monotonic() - started_wall)
+    actual_cpu = max(0.0, read_cpu_seconds() - started_cpu)
+    vcpus = float(os.environ.get("BHULEKH_CLOUD_RUN_VCPUS", "4"))
+    mem_gib = float(os.environ.get("BHULEKH_CLOUD_RUN_MEMORY_GIB", "16"))
+    vcpu_seconds = elapsed * vcpus
+    gib_seconds = elapsed * mem_gib
+    metrics = {
+        "event": "cloud_run_usage",
+        "elapsed_seconds": round(elapsed, 2),
+        "vcpus": vcpus,
+        "memory_gib": mem_gib,
+        "vcpu_seconds": round(vcpu_seconds, 2),
+        "gib_seconds": round(gib_seconds, 2),
+        "actual_cpu_seconds": round(actual_cpu, 2),
+    }
+    line = (
+        f"Compute: {vcpu_seconds:.1f} vCPU-sec · {gib_seconds:.1f} GiB-sec "
+        f"({elapsed:.1f}s wall · {actual_cpu:.1f}s actual CPU)"
+    )
+    return metrics, line
+
+
 async def scrape_request(coordinator, job, root, bucket, notifier, scrape=run_cloud_scrape):
+    started_wall = time.monotonic()
+    started_cpu = read_cpu_seconds()
     inputs = job["inputs"]
     message_id = inputs["status_message_id"]
     villages = job["villages"]
@@ -189,10 +226,12 @@ async def scrape_request(coordinator, job, root, bucket, notifier, scrape=run_cl
         if len(selected) > 1:
             await asyncio.sleep(1)
 
+    metrics, usage_line = format_usage_summary(started_wall, started_cpu)
+    print(json.dumps(metrics), flush=True)
     notifier.controls = (("files", "Get files"), ("new", "New session"))
     if unresolved:
         notifier.controls += (("retry", "Retry unresolved"),)
-    text = f"✅ Bhulekh · Download finished\n{delivered} files sent · {len(villages)} villages selected"
+    text = f"✅ Bhulekh · Download finished\n{delivered} files sent · {len(villages)} villages selected\n{usage_line}"
     if unresolved:
         text += f"\n{unresolved} villages had unresolved work."
     if oversized:
@@ -218,6 +257,8 @@ async def run():
     notifier.job_id = coordinator.job_id
     notifier.generation = coordinator.generation
     status = "failed"
+    started_wall = time.monotonic()
+    started_cpu = read_cpu_seconds()
     try:
         if claim["stop"]:
             status = "stopped"
@@ -229,8 +270,10 @@ async def run():
     finally:
         await coordinator.call("finish", status=status)
         if status in ("paused", "stopped", "failed"):
+            metrics, usage_line = format_usage_summary(started_wall, started_cpu)
+            print(json.dumps(metrics), flush=True)
             notifier.controls = RECOVERY_CONTROLS
-            text = f"⏸ Bhulekh · {status.title()}\nUse Resume to recover the work already saved."
+            text = f"⏸ Bhulekh · {status.title()}\nUse Resume to recover the work already saved.\n{usage_line}"
             await asyncio.to_thread(notifier.edit_message, inputs["status_message_id"], text)
 
 

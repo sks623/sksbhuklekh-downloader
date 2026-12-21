@@ -73,6 +73,8 @@ async def test_cloud_runner_locks_one_village_at_a_time_and_delivers_one_zip(tmp
     ]
     assert notifier.uploads == [["6-3-502.xlsx", "6-3-503.xlsx"]]
     assert "1 files sent" in notifier.cards[-1]
+    assert "vCPU-sec" in notifier.cards[-1]
+    assert "actual CPU" in notifier.cards[-1]
 
 
 @pytest.mark.asyncio
