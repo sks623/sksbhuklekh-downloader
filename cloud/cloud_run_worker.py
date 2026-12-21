@@ -290,7 +290,7 @@ async def _run_multi_village_session(
                 discovery_lanes=10,
                 discover_first=True,
                 discovery_headstart_seconds=6.0,
-                tabs_per_browser=4,
+                tabs_per_browser=2,
                 reuse_saved_forever=not restart_from_scratch,
                 batch_persist_seconds=1.0,
                 batch_persist_tasks=25,
