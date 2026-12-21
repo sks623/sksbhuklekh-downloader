@@ -570,8 +570,7 @@ async function handleMessage(env, msg) {
     state.awaitingSearchFor = null;
     state.page = 0;
     await saveState(env, chatId, state);
-    // Only "SKS" opens the menu; ignore /start and other stray text outside village search.
-  return;
+    await renderCurrentView(env, chatId, null, state, true);
     return;
   }
 
@@ -603,8 +602,7 @@ async function handleMessage(env, msg) {
     state.awaitingSearchFor = null;
     state.page = 0;
     await saveState(env, chatId, state);
-    // Only "SKS" opens the menu; ignore /start and other stray text outside village search.
-  return;
+    await renderCurrentView(env, chatId, null, state, true);
     return;
   }
 
